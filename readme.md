@@ -2,8 +2,7 @@ SkyGuard.
 A drone detection system.
 
 Find the best.pt on https://drive.google.com/file/d/1O_r1fPU53s1wvmW7EDEtE1hNk7rbmZjd/view?usp=sharing
-
-<div>
+||| note
     steps to install and run:
         1. Pull the repo
         2. Download the best.pt
@@ -28,7 +27,7 @@ Find the best.pt on https://drive.google.com/file/d/1O_r1fPU53s1wvmW7EDEtE1hNk7r
             uvicorn server:app --host 0.0.0.0 --port 8000 --workers 1
             head to:
                 http://localhost:8000/static/index.html
-</div>
+
 dataset: https://www.kaggle.com/datasets/muki2003/yolo-drone-detection-dataset
 
 With 💻, ☕ & 💖 ~ Sriram
