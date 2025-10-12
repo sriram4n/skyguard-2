@@ -3,6 +3,9 @@ A drone detection system.
 
 Find the best.pt on https://drive.google.com/file/d/1O_r1fPU53s1wvmW7EDEtE1hNk7rbmZjd/view?usp=sharing
 
+<div style="border: 2px solid #00ADB5; border-radius: 10px; padding: 15px; background-color: #222831; color: #EEEEEE;">
+<b>💡 Pro Tip:</b> Use <code>venv</code> to isolate dependencies and avoid package conflicts.
+</div>
 steps to install and run:
     1. Pull the repo
     2. Download the best.pt
