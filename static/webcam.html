@@ -1,0 +1,862 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Webcam Stream</title>
+    <style>
+      :root {
+        --glass-bg: rgba(255, 255, 255, 0.05);
+        --glass-border: rgb(24, 29, 34);
+        --glass-hover: rgb(28, 24, 29);
+        --text-muted: #aaa;
+      }
+
+      /* ---------- PAGE ---------- */
+      body {
+        background: #111;
+        color: #eee;
+        font-family: Arial, sans-serif;
+        margin: 0;
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        overflow: hidden;
+        position: relative;
+        padding-top: 12px;
+      }
+
+      /* background image (does NOT capture pointer events) */
+      body::before {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background-image: url("https://static.vecteezy.com/system/resources/thumbnails/023/800/486/small/cloud-in-the-sky-with-pastel-background-ai-generative-photo.jpg");
+        background-size: cover;
+        background-position: center;
+        opacity: 0.18;
+        filter: brightness(0.6) blur(4px);
+        z-index: 0;
+        pointer-events: none; /* <- critical: allow clicks through the bg */
+      }
+
+      /* ---------- REUSABLE GLASS BUTTON ---------- */
+      .glass-btn {
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--glass-bg);
+        border: 1px solid var(--glass-border);
+        color: #fff;
+        cursor: pointer;
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 0.3px;
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
+        transition: transform 0.18s ease, box-shadow 0.18s ease,
+          background 0.18s ease;
+        box-shadow: 0 0 10px var(--glass-border);
+        z-index: 80; /* ensure buttons sit above bg/drawer */
+        position: relative;
+      }
+
+      /* larger primary */
+      .glass-btn.large {
+        padding: 14px 28px;
+        border-radius: 10px;
+        font-size: 16px;
+      }
+
+      .glass-btn:hover {
+        background: var(--glass-hover);
+        transform: scale(1.06);
+        box-shadow: 0 0 24px var(--glass-hover);
+      }
+      .glass-btn:active {
+        transform: scale(0.96);
+      }
+
+      /* ---------- LAYOUT ---------- */
+      .topbar {
+        width: 100%;
+        max-width: 1280px;
+        padding: 12px 20px;
+        box-sizing: border-box;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        z-index: 30;
+      }
+
+      h2 {
+        margin: 0;
+        text-align: center;
+        font-size: 18px;
+        z-index: 1;
+        text-shadow: 0 0 8px rgb(28, 24, 29);
+      }
+
+      .controls {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        justify-content: center;
+        margin-top: 10px;
+        z-index: 30;
+      }
+      .controls input {
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.06);
+        background: #0c0c0c;
+        color: #eee;
+      }
+
+      #main {
+        flex: 1;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        width: 100%;
+        gap: 20px;
+        z-index: 20;
+        padding: 12px;
+        box-sizing: border-box;
+      }
+
+      #viewer {
+        position: relative;
+        width: 960px;
+        max-width: calc(100% - 40px);
+        height: 540px;
+        max-height: calc(100vh - 160px);
+        border: 2px solid #222;
+        border-radius: 8px;
+        overflow: hidden;
+        background: #000;
+        box-shadow: 0 6px 30px rgba(0, 0, 0, 0.6);
+        z-index: 20;
+      }
+
+      video {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+      canvas {
+        position: absolute;
+        left: 0;
+        top: 0;
+        pointer-events: none;
+      }
+
+      /* ALERT */
+      /* ALERT banner - centered, glass style */
+      #alertBox {
+        position: fixed;
+        top: 50%;
+        left: 50%;
+        transform: translate(-50%, -50%);
+        background: rgba(198, 40, 40, 0.8); /* red tint but glassy */
+        color: #fff;
+        padding: 24px 48px;
+        font-size: 26px;
+        font-weight: 800;
+        border-radius: 16px;
+        display: none;
+        box-shadow: 0 0 40px rgba(0, 0, 0, 0.6);
+        z-index: 9999;
+        animation: flash 0.3s alternate infinite;
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+        text-align: center;
+        letter-spacing: 1px;
+        border: 1px solid rgba(255, 255, 255, 0.1);
+      }
+      @keyframes flash {
+        from {
+          opacity: 0.6;
+          transform: translate(-50%, -50%) scale(1);
+        }
+        to {
+          opacity: 1;
+          transform: translate(-50%, -50%) scale(1.05);
+        }
+      }
+
+      /* ---------- DRAWER ---------- */
+      #drawer {
+        position: fixed;
+        top: 0;
+        left: -360px;
+        width: 340px;
+        height: 100vh;
+        background: #0b0b0b;
+        box-shadow: 6px 0 30px rgba(0, 0, 0, 0.6);
+        z-index: 70;
+        padding: 18px;
+        box-sizing: border-box;
+        transition: left 240ms cubic-bezier(0.2, 0.9, 0.2, 1);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      #drawer.open {
+        left: 0;
+      }
+      #drawer h3 {
+        margin: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        color: #ddd;
+      }
+      #drawerClose {
+        font-size: 18px;
+      }
+
+      /* logs */
+      #log {
+        background: transparent;
+        flex: 1;
+        overflow: auto;
+        color: #ddd;
+        font-size: 13px;
+        border-radius: 6px;
+        padding-right: 6px;
+      }
+      #drawerFooter {
+        font-size: 12px;
+        color: #999;
+        text-align: center;
+        padding-top: 6px;
+      }
+
+      /* hamburger sits under drawer when open (no overlap) */
+      .hamburger {
+        position: fixed;
+        top: 12px;
+        left: 12px;
+        z-index: 60;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      /* responsive */
+      @media (max-width: 700px) {
+        #viewer {
+          width: 100%;
+          height: calc(100vh - 220px);
+          max-height: none;
+          border-radius: 6px;
+        }
+        .topbar {
+          padding-left: 56px;
+          padding-right: 56px;
+        }
+      }
+      /* ---- pretty log styles ---- */
+      .log-entry {
+        padding: 10px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.02);
+        border: 1px solid rgba(255, 255, 255, 0.02);
+        margin-bottom: 10px;
+        font-size: 13px;
+        color: #eaeaea;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+      }
+
+      .log-row {
+        display: flex;
+        gap: 8px;
+        align-items: flex-start;
+        justify-content: space-between;
+      }
+      .log-left {
+        flex: 1;
+        min-width: 0;
+      }
+      .log-meta {
+        color: var(--text-muted);
+        font-size: 12px;
+        margin-bottom: 6px;
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+
+      .badge {
+        padding: 4px 8px;
+        border-radius: 999px;
+        font-weight: 700;
+        font-size: 12px;
+        display: inline-block;
+        letter-spacing: 0.4px;
+      }
+
+      .badge.alert {
+        background: linear-gradient(90deg, #ff5f5f, #c62828);
+        color: #fff;
+      }
+      .badge.info {
+        background: rgba(255, 255, 255, 0.04);
+        color: #fff;
+        border: 1px solid rgba(255, 255, 255, 0.03);
+      }
+
+      .conf {
+        font-weight: 700;
+        padding: 3px 8px;
+        border-radius: 6px;
+        font-size: 12px;
+        color: #000;
+        background: #ffd;
+      }
+
+      .box-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .box-item {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        font-size: 13px;
+        color: #ddd;
+        background: rgba(255, 255, 255, 0.01);
+        padding: 6px;
+        border-radius: 6px;
+        border: 1px solid rgba(255, 255, 255, 0.02);
+      }
+      .box-coords {
+        font-family: monospace;
+        color: #cfcfcf;
+        font-size: 12px;
+      }
+      .raw-json {
+        margin-top: 8px;
+        background: rgba(0, 0, 0, 0.4);
+        color: #ddd;
+        padding: 8px;
+        border-radius: 6px;
+        font-family: monospace;
+        font-size: 12px;
+        display: none;
+        white-space: pre-wrap;
+        max-height: 220px;
+        overflow: auto;
+      }
+
+      /* clickable toggle link */
+      .json-toggle {
+        color: #9ec4ff;
+        cursor: pointer;
+        font-size: 12px;
+        text-decoration: underline;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- hamburger (glass) -->
+    <button
+      id="hamburger"
+      class="hamburger glass-btn"
+      type="button"
+      aria-label="Open logs"
+    >
+      ☰ Logs
+    </button>
+
+    <!-- top title + controls -->
+    <div class="topbar" role="banner">
+      <div
+        style="
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 6px;
+        "
+      >
+        <h2>Webcam Stream</h2>
+        <div class="controls">
+          <button id="startBtn" class="glass-btn" type="button">Start</button>
+          <button id="stopBtn" class="glass-btn" type="button" disabled>
+            Stop
+          </button>
+          <label
+            >Send FPS:
+            <input
+              id="sendFps"
+              type="number"
+              value="6"
+              min="1"
+              max="24"
+              style="width: 60px"
+          /></label>
+          <label
+            >Infer FPS:
+            <input
+              id="inferFps"
+              type="number"
+              value="6"
+              min="1"
+              max="12"
+              style="width: 60px"
+          /></label>
+          <button id="wsBtn" class="glass-btn" type="button">Connect WS</button>
+          <span class="small" id="status">Idle</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ALERT -->
+    <div id="alertBox">🚨 DRONE DETECTED! 🚨</div>
+
+    <!-- main -->
+    <div id="main">
+      <div id="viewer">
+        <video id="cam" autoplay muted playsinline></video>
+        <canvas id="overlay"></canvas>
+      </div>
+    </div>
+
+    <!-- drawer -->
+    <aside id="drawer" aria-hidden="true">
+      <h3>
+        Logs
+        <button
+          id="drawerClose"
+          class="glass-btn"
+          type="button"
+          title="Close logs"
+        >
+          ✕
+        </button>
+      </h3>
+      <div id="log" aria-live="polite"></div>
+      <div id="drawerFooter">Logs appear here. Close the menu to hide.</div>
+    </aside>
+
+    <script>
+      /* DRAWER UI */
+      const hamburger = document.getElementById("hamburger");
+      const drawer = document.getElementById("drawer");
+      const drawerClose = document.getElementById("drawerClose");
+
+      function openDrawer() {
+        drawer.classList.add("open");
+        drawer.setAttribute("aria-hidden", "false");
+        hamburger.style.opacity = "0.9";
+      }
+      function closeDrawer() {
+        drawer.classList.remove("open");
+        drawer.setAttribute("aria-hidden", "true");
+        hamburger.style.opacity = "1";
+      }
+
+      hamburger.addEventListener("click", () => {
+        if (drawer.classList.contains("open")) closeDrawer();
+        else openDrawer();
+      });
+      drawerClose.addEventListener("click", closeDrawer);
+
+      /* MAIN APP JS (unchanged logic) */
+      const startBtn = document.getElementById("startBtn"),
+        stopBtn = document.getElementById("stopBtn"),
+        wsBtn = document.getElementById("wsBtn");
+      const sendFps = document.getElementById("sendFps"),
+        inferFps = document.getElementById("inferFps");
+      const status = document.getElementById("status"),
+        logEl = document.getElementById("log");
+      const videoEl = document.getElementById("cam"),
+        overlay = document.getElementById("overlay");
+      const alertBox = document.getElementById("alertBox");
+
+      let stream = null,
+        ws = null,
+        sendInterval = null,
+        captureCanvas = null,
+        captureCtx = null;
+
+      function L(m) {
+        // create entry container
+        const entry = document.createElement("div");
+        entry.className = "log-entry";
+
+        // If it's an ALERT:... message, parse and pretty render
+        if (typeof m === "string" && m.startsWith("ALERT:")) {
+          let payload = null;
+          try {
+            payload = JSON.parse(m.slice(6));
+          } catch (e) {
+            // fallback to raw text if parsing fails
+            payload = { raw: m.slice(6) };
+          }
+
+          // top meta row
+          const meta = document.createElement("div");
+          meta.className = "log-meta";
+
+          // timestamp
+          let ts = payload.timestamp ? new Date(payload.timestamp) : new Date();
+          const tsSpan = document.createElement("span");
+          tsSpan.className = "timestamp";
+          tsSpan.innerText = ts.toLocaleString();
+          meta.appendChild(tsSpan);
+
+          // alert badge
+          const badge = document.createElement("span");
+          badge.className = "badge alert";
+          badge.innerText = "ALERT";
+          meta.appendChild(badge);
+
+          // max confidence if present
+          if (payload.max_conf !== undefined) {
+            const conf = document.createElement("span");
+            conf.className = "conf";
+            conf.innerText = (payload.max_conf * 100).toFixed(1) + "%";
+            // color code confidence background
+            const confVal = payload.max_conf;
+            if (confVal >= 0.85)
+              conf.style.background = "#7CFC00"; // bright green
+            else if (confVal >= 0.7)
+              conf.style.background = "#FFD54F"; // yellow
+            else conf.style.background = "#FF8A65"; // orange red
+            meta.appendChild(conf);
+          }
+
+          // number of boxes
+          if (payload.num_boxes !== undefined) {
+            const nb = document.createElement("span");
+            nb.className = "badge info";
+            nb.innerText = `${payload.num_boxes} box${
+              payload.num_boxes === 1 ? "" : "es"
+            }`;
+            meta.appendChild(nb);
+          }
+
+          // left content
+          const left = document.createElement("div");
+          left.className = "log-left";
+
+          // short message/title
+          const title = document.createElement("div");
+          title.style.fontWeight = "700";
+          title.style.marginBottom = "6px";
+          title.innerText = payload.message || "Detection payload received";
+          left.appendChild(title);
+
+          // boxes list
+          if (Array.isArray(payload.boxes) && payload.boxes.length) {
+            const boxList = document.createElement("div");
+            boxList.className = "box-list";
+            payload.boxes.forEach((b, idx) => {
+              // expected format: [x1,y1,x2,y2,class,conf]
+              const [x1, y1, x2, y2, cls, conf] = b;
+              const boxItem = document.createElement("div");
+              boxItem.className = "box-item";
+              const idxSpan = document.createElement("div");
+              idxSpan.innerText = `#${idx + 1}`;
+              idxSpan.style.minWidth = "30px";
+              idxSpan.style.fontWeight = "700";
+              idxSpan.style.color = "#9ec4ff";
+              const coords = document.createElement("div");
+              coords.className = "box-coords";
+              coords.innerText = `x1:${x1} y1:${y1} x2:${x2} y2:${y2}`;
+              const clsSpan = document.createElement("div");
+              clsSpan.innerText = `class:${cls}`;
+              clsSpan.style.marginLeft = "8px";
+              clsSpan.style.opacity = "0.9";
+              const confSpan = document.createElement("div");
+              confSpan.innerText = (conf * 100).toFixed(1) + "%";
+              confSpan.style.marginLeft = "auto";
+              confSpan.style.fontWeight = "700";
+              confSpan.style.color = "#000";
+              confSpan.style.background = conf >= 0.7 ? "#ffd54f" : "#ff8a65";
+              confSpan.style.padding = "3px 8px";
+              confSpan.style.borderRadius = "6px";
+              boxItem.appendChild(idxSpan);
+              boxItem.appendChild(coords);
+              boxItem.appendChild(clsSpan);
+              boxItem.appendChild(confSpan);
+              boxList.appendChild(boxItem);
+            });
+            left.appendChild(boxList);
+          }
+
+          // collapsible raw JSON
+          const raw = document.createElement("div");
+          raw.className = "raw-json";
+          raw.innerText = JSON.stringify(payload, null, 2);
+
+          const toggle = document.createElement("div");
+          toggle.className = "json-toggle";
+          toggle.innerText = "Show raw JSON";
+          toggle.onclick = () => {
+            if (raw.style.display === "block") {
+              raw.style.display = "none";
+              toggle.innerText = "Show raw JSON";
+            } else {
+              raw.style.display = "block";
+              toggle.innerText = "Hide raw JSON";
+            }
+          };
+
+          // compose entry
+          entry.appendChild(meta);
+          entry.appendChild(left);
+          entry.appendChild(toggle);
+          entry.appendChild(raw);
+
+          // prepend
+          logEl.prepend(entry);
+          return;
+        }
+
+        // Non-alert messages (simple styled row)
+        const simpleMeta = document.createElement("div");
+        simpleMeta.className = "log-meta";
+        const t = document.createElement("span");
+        t.innerText = new Date().toLocaleTimeString();
+        t.style.color = "var(--text-muted)";
+        simpleMeta.appendChild(t);
+        const txt = document.createElement("div");
+        txt.innerText = typeof m === "string" ? m : JSON.stringify(m);
+        entry.appendChild(simpleMeta);
+        entry.appendChild(txt);
+        logEl.prepend(entry);
+      }
+
+      function setupOverlay() {
+        overlay.width = videoEl.clientWidth;
+        overlay.height = videoEl.clientHeight;
+        clearOverlay();
+      }
+      function clearOverlay() {
+        overlay.getContext("2d").clearRect(0, 0, overlay.width, overlay.height);
+      }
+
+      function showAlert(openDrawerOnAlert = false) {
+        try {
+          alertBox.style.display = "block";
+          const actx = new (window.AudioContext || window.webkitAudioContext)();
+          const o = actx.createOscillator();
+          const g = actx.createGain();
+          o.connect(g);
+          g.connect(actx.destination);
+          o.frequency.value = 880;
+          g.gain.value = 0.16;
+          o.type = "sine";
+          o.start();
+          setTimeout(() => {
+            o.stop();
+            actx.close().catch(() => {});
+          }, 300);
+          setTimeout(() => {
+            alertBox.style.display = "none";
+          }, 2000);
+          if (openDrawerOnAlert) openDrawer();
+        } catch (e) {
+          alertBox.style.display = "block";
+          setTimeout(() => {
+            alertBox.style.display = "none";
+          }, 2000);
+          if (openDrawerOnAlert) openDrawer();
+        }
+      }
+
+      /* camera start/stop */
+      startBtn.onclick = async () => {
+        startBtn.disabled = true;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { width: 1280, height: 720, frameRate: 24 },
+            audio: false,
+          });
+          videoEl.srcObject = stream;
+          await new Promise((r) => (videoEl.onplaying = r));
+          setupOverlay();
+          captureCanvas = document.createElement("canvas");
+          captureCanvas.width = 640;
+          captureCanvas.height = 360;
+          captureCtx = captureCanvas.getContext("2d");
+          stopBtn.disabled = false;
+          status.innerText = "Running";
+          L("Webcam started");
+        } catch (e) {
+          L("Camera error:" + e);
+          startBtn.disabled = false;
+        }
+      };
+
+      stopBtn.onclick = () => {
+        if (stream) {
+          stream.getTracks().forEach((t) => t.stop());
+          stream = null;
+          videoEl.srcObject = null;
+        }
+        if (sendInterval) {
+          clearInterval(sendInterval);
+          sendInterval = null;
+        }
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+        status.innerText = "Stopped";
+        L("Stopped camera");
+      };
+
+      wsBtn.onclick = () => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.close();
+          ws = null;
+          wsBtn.innerText = "Connect WS";
+          return;
+        }
+        ws = new WebSocket(`ws://${location.hostname}:8000/ws_webcam`);
+        ws.binaryType = "arraybuffer";
+        ws.onopen = () => {
+          L("WS connected");
+          wsBtn.innerText = "Disconnect WS";
+          sendConfig();
+        };
+        ws.onmessage = (evt) => {
+          try {
+            const p = JSON.parse(evt.data);
+            if (p.alert) {
+              L("ALERT:" + JSON.stringify(p.payload));
+              drawBoxes(p.payload.boxes, p.payload.frame_w, p.payload.frame_h);
+              showAlert(true);
+              return;
+            }
+            if (p.boxes !== undefined) {
+              drawBoxes(p.boxes, p.frame_w || 640, p.frame_h || 360);
+              const high =
+                Array.isArray(p.boxes) && p.boxes.some((b) => b[5] >= 0.7);
+              if (high) showAlert(true);
+            }
+          } catch (e) {
+            console.warn(e);
+          }
+        };
+        ws.onclose = () => {
+          L("WS closed");
+          wsBtn.innerText = "Connect WS";
+        };
+      };
+
+      function sendConfig() {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          const cfg = {
+            type: "config",
+            alert_conf: 0.6,
+            infer_fps: parseFloat(inferFps.value) || 6,
+          };
+          try {
+            ws.send(JSON.stringify(cfg));
+            L("Sent config");
+          } catch (e) {
+            console.warn(e);
+          }
+        }
+      }
+
+      inferFps.onchange = () => {
+        sendConfig();
+      };
+      sendFps.onchange = () => {
+        if (sendInterval) {
+          clearInterval(sendInterval);
+          sendInterval = null;
+          startSending();
+        }
+      };
+
+      function startSending() {
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          L("Open WS first");
+          return;
+        }
+        if (!captureCtx) {
+          L("Start camera first");
+          return;
+        }
+        const fps = Math.max(1, Math.min(24, parseInt(sendFps.value || 6)));
+        const ms = Math.round(1000 / fps);
+        if (sendInterval) clearInterval(sendInterval);
+        sendInterval = setInterval(() => {
+          try {
+            captureCtx.drawImage(
+              videoEl,
+              0,
+              0,
+              captureCanvas.width,
+              captureCanvas.height
+            );
+            captureCanvas.toBlob(
+              (blob) => {
+                if (!blob) return;
+                blob.arrayBuffer().then((buf) => {
+                  try {
+                    ws.send(buf);
+                  } catch (e) {
+                    console.warn("send err", e);
+                  }
+                });
+              },
+              "image/jpeg",
+              0.6
+            );
+          } catch (e) {
+            console.warn("capture err", e);
+          }
+        }, ms);
+        L(`Sending at ${fps} fps`);
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden && sendInterval) {
+          clearInterval(sendInterval);
+          sendInterval = null;
+        }
+      });
+
+      function drawBoxes(boxes, srcW, srcH) {
+        clearOverlay();
+        if (!boxes || boxes.length === 0) return;
+        const ctx = overlay.getContext("2d");
+        const sx = overlay.width / srcW,
+          sy = overlay.height / srcH;
+        ctx.strokeStyle = "lime";
+        ctx.lineWidth = 2;
+        ctx.font = "12px Arial";
+        ctx.fillStyle = "lime";
+        boxes.forEach((b) => {
+          const [x1, y1, x2, y2, cls, conf] = b;
+          ctx.strokeRect(x1 * sx, y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy);
+          ctx.fillText(`${cls}:${conf.toFixed(2)}`, x1 * sx + 4, y1 * sy + 14);
+        });
+      }
+
+      window.addEventListener("resize", setupOverlay);
+      videoEl.addEventListener("playing", setupOverlay);
+
+      /* auto-start sending when both WS and camera are ready */
+      (function watchReady() {
+        setInterval(() => {
+          if (ws && ws.readyState === WebSocket.OPEN && !sendInterval && stream)
+            startSending();
+        }, 500);
+      })();
+    </script>
+  </body>
+</html>

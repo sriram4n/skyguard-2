@@ -1,0 +1,133 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>SkyGuard.</title>
+<style>
+  body {
+    background: #111;
+    color: #eee;
+    font-family: Arial, sans-serif;
+    margin: 0;
+    height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* Background image with low opacity and blur */
+  body::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    background-image: url('https://static.vecteezy.com/system/resources/thumbnails/024/892/056/small_2x/vibrant-sunset-sky-over-idyllic-landscape-a-moody-backdrop-generated-by-ai-free-photo.jpg');
+    background-size: cover;
+    background-position: center;
+    opacity: 0.18;
+    filter: brightness(0.6) blur(4px);
+    z-index: 0;
+    pointer-events: none;
+  }
+
+  /* Top-left brand box (glass) - plain text, not a button/link */
+  .brand-box {
+    position: fixed;
+    top: 12px;
+    left: 12px;
+    z-index: 10000;
+    padding: 10px 14px;
+    pointer-events: none; /* ensure it's non-interactive */
+  }
+  .brand-box .brand-text {
+    margin: 0;
+    font-weight: 700;
+    font-size: 21px;
+    color: #fff;
+    line-height: 1;
+    cursor: default;
+  }
+
+  .container {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    max-width: 900px;
+    text-align: center;
+    z-index: 1;
+  }
+
+  .buttons {
+    display: flex;
+    gap: 18px;
+    justify-content: center;
+    flex-wrap: wrap;
+  }
+
+  /* Buttons now use the exact "Logs button" glass style */
+  button {
+    padding: 14px 28px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgb(24, 29, 34);
+    color: #fff;
+    cursor: pointer;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: 0.5px;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    transition: all 0.25s ease;
+    box-shadow: 0 0 10px rgb(24, 29, 34);
+  }
+
+  button:hover {
+    background: rgb(28, 24, 29);
+    border-color: rgb(24, 29, 34);
+    transform: scale(1.07);
+    box-shadow: 0 0 24px rgb(28, 24, 29);
+  }
+
+  button:active {
+    transform: scale(0.96);
+    box-shadow: 0 0 12px rgb(28, 24, 29);
+  }
+
+  h1 {
+    margin: 4px 0;
+    text-shadow: 0 0 8px rgb(28, 24, 29);
+  }
+
+  .small {
+    color: #aaa;
+    font-size: 14px;
+  }
+
+  /* responsive tweak: move brand box slightly for very small screens */
+  @media (max-width: 420px) {
+    .brand-box { top: 8px; left: 8px; padding: 8px 10px; }
+    .brand-box .brand-text { font-size: 14px; }
+  }
+</style>
+</head>
+<body>
+
+  <!-- Top-left H1 brand box (plain text) -->
+  <div class="brand-box" aria-hidden="true">
+    <h1 class="brand-text">SkyGuard.</h1>
+  </div>
+
+  <div class="container">
+    <h1>Choose Mode</h1>
+    <div class="buttons">
+      <button onclick="location.href='/phone'">📱 Phone Stream</button>
+      <button onclick="location.href='/webcam'">🎥 Webcam Stream</button>
+    </div>
+    <p class="small">Made with &lt;3 ~ Sriram</p>
+  </div>
+</body>
+</html>

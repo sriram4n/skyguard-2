@@ -1,0 +1,445 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>Phone Stream — SkyGuard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+:root{
+  --glass-bg: rgba(255,255,255,0.05);
+  --glass-border: rgb(24,29,34);
+  --glass-hover: rgb(28,24,29);
+  --text-muted: #aaa;
+  --cloud-url: url('https://static.vecteezy.com/system/resources/thumbnails/023/800/486/small/cloud-in-the-sky-with-pastel-background-ai-generative-photo.jpg');
+}
+
+/* ---------- PAGE ---------- */
+html,body { height:100%; }
+body {
+  background: #111;
+  color: #eee;
+  font-family: Arial, Helvetica, sans-serif;
+  margin: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow: hidden;
+  position: relative;
+  padding-top: 12px;
+}
+
+/* background image (does NOT capture pointer events) */
+body::before {
+  content: "";
+  position: absolute;
+  top:0; left:0;
+  width:100%; height:100%;
+  background-image: var(--cloud-url);
+  background-size: cover;
+  background-position: center;
+  opacity: 0.18;
+  filter: brightness(0.6) blur(4px);
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* subtle dark veil so UI stays readable */
+body::after {
+  content:"";
+  position:absolute; inset:0;
+  background: rgba(8,12,18,0.35);
+  z-index:1;
+  pointer-events:none;
+}
+
+/* ---------- REUSABLE GLASS BUTTON ---------- */
+.glass-btn {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  color: #fff;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  transition: transform .18s ease, box-shadow .18s ease, background .18s ease;
+  box-shadow: 0 0 10px var(--glass-border);
+  z-index: 80;
+  position: relative;
+}
+.glass-btn.large { padding: 14px 28px; border-radius:10px; font-size:16px; }
+.glass-btn:hover { background: var(--glass-hover); transform: scale(1.06); box-shadow: 0 0 24px var(--glass-hover); }
+.glass-btn:active { transform: scale(0.96); }
+
+/* ---------- LAYOUT ---------- */
+.topbar {
+  width: 100%;
+  max-width: 1280px;
+  padding: 12px 20px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  z-index: 30;
+}
+h2 { margin:0; text-align:center; font-size:18px; z-index:1; text-shadow:0 0 8px rgb(28,24,29); color:#eaeff6; }
+
+.controls {
+  display:flex; gap:8px; align-items:center; justify-content:center; margin-top:10px; z-index:30; flex-wrap:wrap;
+}
+.controls input { padding:6px 8px; border-radius:6px; border:1px solid rgba(255,255,255,0.06); background:#0c0c0c; color:#eee }
+
+/* main viewer area */
+#main {
+  flex: 1;
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  width:100%;
+  gap:20px;
+  z-index:20;
+  padding:12px;
+  box-sizing:border-box;
+}
+
+/* viewer */
+#viewer {
+  position: relative;
+  width: 960px;
+  max-width: calc(100% - 40px);
+  height: 540px;
+  max-height: calc(100vh - 160px);
+  border: 2px solid #222;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #000;
+  box-shadow: 0 6px 30px rgba(0,0,0,0.6);
+  z-index: 20;
+}
+#preview { width:100%; height:100%; object-fit:cover; display:block; background:#000; user-select:none; -webkit-user-drag:none; }
+canvas { position:absolute; left:0; top:0; pointer-events:none; }
+
+/* viewer tiny status / error */
+#phoneStatus { position:absolute; left:12px; bottom:12px; z-index:80; background:rgba(0,0,0,0.45); padding:6px 10px; border-radius:8px; color:#cfe3fb; font-weight:700; font-size:13px; backdrop-filter:blur(6px); }
+#phoneError { position:absolute; right:12px; bottom:12px; z-index:80; background: rgba(198,40,40,0.95); color:#fff; padding:6px 10px; border-radius:8px; font-weight:700; display:none; }
+
+/* ALERT (center) */
+#alertBox {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%,-50%);
+  background: rgba(198,40,40,0.9);
+  color: #fff;
+  padding: 24px 48px;
+  font-size: 26px;
+  font-weight: 800;
+  border-radius: 16px;
+  display: none;
+  box-shadow: 0 0 40px rgba(0,0,0,0.6);
+  z-index: 9999;
+  animation: flash 0.3s alternate infinite;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  text-align:center;
+  letter-spacing:1px;
+  border:1px solid rgba(255,255,255,0.1);
+}
+@keyframes flash{ from{ opacity:0.6; transform: translate(-50%,-50%) scale(1); } to{ opacity:1; transform: translate(-50%,-50%) scale(1.05);} }
+
+/* ---------- DRAWER / LOGS ---------- */
+.hamburger { position: fixed; top:12px; left:12px; z-index:60; display:flex; align-items:center; gap:8px; }
+#drawer {
+  position: fixed; top:0; left:-360px; width:340px; height:100vh;
+  background:#0b0b0b; box-shadow:6px 0 30px rgba(0,0,0,0.6);
+  z-index:70; padding:18px; box-sizing:border-box; transition:left 240ms cubic-bezier(.2,.9,.2,1);
+  display:flex; flex-direction:column; gap:12px;
+}
+#drawer.open { left:0; }
+#drawer h3 { margin:0; display:flex; align-items:center; justify-content:space-between; gap:8px; color:#ddd; }
+#drawerClose { font-size:18px; }
+#log { background:transparent; flex:1; overflow:auto; color:#ddd; font-size:13px; border-radius:6px; padding-right:6px; }
+#drawerFooter { font-size:12px; color:#999; text-align:center; padding-top:6px; }
+
+/* pretty log styles (match webcam page) */
+.log-entry{ padding:10px; border-radius:8px; background: rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.02); margin-bottom:10px; font-size:13px; color:#eaeaea; box-shadow:0 2px 8px rgba(0,0,0,0.4); }
+.log-meta{ color:var(--text-muted); font-size:12px; margin-bottom:6px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.badge{ padding:4px 8px; border-radius:999px; font-weight:700; font-size:12px; display:inline-block; letter-spacing:0.4px; }
+.badge.alert{ background:linear-gradient(90deg,#ff5f5f,#c62828); color:#fff; }
+.badge.info{ background: rgba(255,255,255,0.04); color:#fff; border:1px solid rgba(255,255,255,0.03); }
+.conf{ font-weight:700; padding:3px 8px; border-radius:6px; font-size:12px; color:#000; background:#ffd; }
+.box-list{ display:flex; flex-direction:column; gap:6px; margin-top:8px; }
+.box-item{ display:flex; gap:8px; align-items:center; font-size:13px; color:#ddd; background: rgba(255,255,255,0.01); padding:6px; border-radius:6px; border:1px solid rgba(255,255,255,0.02); }
+.box-coords{ font-family:monospace; color:#cfcfcf; font-size:12px; }
+.raw-json{ margin-top:8px; background: rgba(0,0,0,0.4); color:#ddd; padding:8px; border-radius:6px; font-family:monospace; font-size:12px; display:none; white-space:pre-wrap; max-height:220px; overflow:auto; }
+.json-toggle{ color:#9ec4ff; cursor:pointer; font-size:12px; text-decoration:underline; }
+
+/* responsive */
+@media (max-width:700px){
+  #viewer{ width:100%; height: calc(100vh - 220px); max-height:none; border-radius:6px; }
+  .topbar{ padding-left:56px; padding-right:56px; }
+  #drawer{ width:92vw; left:-100vw; }
+  #drawer.open{ left:0; }
+}
+</style>
+</head>
+<body>
+
+<!-- hamburger / logs -->
+<button id="hamburger" class="hamburger glass-btn" type="button" aria-label="Open logs">☰ Logs</button>
+
+<!-- topbar -->
+<div class="topbar" role="banner">
+  <div style="display:flex;flex-direction:column;align-items:center;gap:6px;">
+    <h2>Phone Stream — SkyGuard</h2>
+    <div class="controls">
+      <button id="startPhone" class="glass-btn large" type="button">Start Phone Stream</button>
+      <button id="stopPhone" class="glass-btn" type="button" disabled>Stop</button>
+      <button id="connectWs" class="glass-btn" type="button">Connect WS</button>
+      <button id="disconnectWs" class="glass-btn" type="button" disabled>Disconnect WS</button>
+      <span id="status" class="small" style="color:var(--text-muted)">Idle</span>
+    </div>
+  </div>
+</div>
+
+<!-- centered alert -->
+<div id="alertBox">🚨 DRONE DETECTED! 🚨</div>
+
+<!-- main viewer -->
+<div id="main">
+  <div id="viewer">
+    <img id="preview" src="/phone_preview" alt="phone preview">
+    <canvas id="overlay"></canvas>
+    <div id="phoneStatus">Connecting…</div>
+    <div id="phoneError">No stream</div>
+  </div>
+</div>
+
+<!-- logs drawer -->
+<aside id="drawer" aria-hidden="true">
+  <h3>Logs <button id="drawerClose" class="glass-btn" type="button" title="Close logs">✕</button></h3>
+  <div id="log" aria-live="polite"></div>
+  <div id="drawerFooter">Logs appear here — click any entry to expand details.</div>
+</aside>
+
+<script>
+/* UI elements */
+const hamburger = document.getElementById('hamburger');
+const drawer = document.getElementById('drawer');
+const drawerClose = document.getElementById('drawerClose');
+const preview = document.getElementById('preview');
+const overlay = document.getElementById('overlay');
+const ctx = overlay.getContext('2d');
+const alertBox = document.getElementById('alertBox');
+const startBtn = document.getElementById('startPhone');
+const stopBtn = document.getElementById('stopPhone');
+const connectBtn = document.getElementById('connectWs');
+const disconnectBtn = document.getElementById('disconnectWs');
+const statusEl = document.getElementById('status');
+const phoneStatus = document.getElementById('phoneStatus');
+const phoneError = document.getElementById('phoneError');
+const logEl = document.getElementById('log');
+
+let ws = null, lastPreviewObjectUrl = null, sendInterval = null, captureCanvas = null, captureCtx = null;
+
+/* Drawer handlers */
+function openDrawer(){ drawer.classList.add('open'); drawer.setAttribute('aria-hidden','false'); hamburger.style.opacity='0.9'; }
+function closeDrawer(){ drawer.classList.remove('open'); drawer.setAttribute('aria-hidden','true'); hamburger.style.opacity='1'; }
+hamburger.addEventListener('click', ()=> { drawer.classList.toggle('open'); drawer.setAttribute('aria-hidden', String(!drawer.classList.contains('open'))); });
+drawerClose.addEventListener('click', closeDrawer);
+
+/* Pretty logger (ALERT-aware) */
+function L(m){
+  const entry = document.createElement('div'); entry.className = 'log-entry';
+  if(typeof m === 'string' && m.startsWith('ALERT:')){
+    let payload=null;
+    try{ payload = JSON.parse(m.slice(6)); }catch(e){ payload = { raw: m.slice(6) }; }
+
+    const meta = document.createElement('div'); meta.className='log-meta';
+    const ts = document.createElement('span'); const dt = payload.timestamp ? new Date(payload.timestamp) : new Date();
+    ts.innerText = dt.toLocaleString(); meta.appendChild(ts);
+    const badge = document.createElement('span'); badge.className='badge alert'; badge.innerText='ALERT'; meta.appendChild(badge);
+    if(payload.max_conf !== undefined){
+      const conf = document.createElement('span'); conf.className='conf'; conf.innerText = (payload.max_conf*100).toFixed(1) + '%';
+      if(payload.max_conf >= 0.85) conf.style.background = '#7CFC00';
+      else if(payload.max_conf >= 0.7) conf.style.background = '#FFD54F';
+      else conf.style.background = '#FF8A65';
+      meta.appendChild(conf);
+    }
+    if(payload.num_boxes !== undefined){
+      const nb = document.createElement('span'); nb.className='badge info'; nb.innerText = `${payload.num_boxes} box${payload.num_boxes===1?'':'es'}`; meta.appendChild(nb);
+    }
+
+    const title = document.createElement('div'); title.style.fontWeight='700'; title.style.marginBottom='6px'; title.innerText = payload.message || 'Detection received';
+    entry.appendChild(meta); entry.appendChild(title);
+
+    if(Array.isArray(payload.boxes) && payload.boxes.length){
+      const boxList = document.createElement('div'); boxList.className='box-list';
+      payload.boxes.forEach((b, idx) => {
+        const [x1,y1,x2,y2,cls,conf] = b;
+        const boxItem = document.createElement('div'); boxItem.className='box-item';
+        const idxSpan = document.createElement('div'); idxSpan.innerText = `#${idx+1}`; idxSpan.style.minWidth='28px'; idxSpan.style.fontWeight='700'; idxSpan.style.color='#9ec4ff';
+        const coords = document.createElement('div'); coords.className='box-coords'; coords.innerText = `x1:${x1} y1:${y1} x2:${x2} y2:${y2}`;
+        const clsSpan = document.createElement('div'); clsSpan.innerText = `class:${cls}`; clsSpan.style.opacity='0.95';
+        const confSpan = document.createElement('div'); confSpan.innerText = (conf*100).toFixed(1) + '%'; confSpan.style.marginLeft='auto'; confSpan.style.fontWeight='800';
+        confSpan.style.padding='4px 8px'; confSpan.style.borderRadius='8px'; confSpan.style.color='#071428';
+        confSpan.style.background = conf >= 0.7 ? '#ffd54f' : '#ff8a65';
+        boxItem.appendChild(idxSpan); boxItem.appendChild(coords); boxItem.appendChild(clsSpan); boxItem.appendChild(confSpan);
+        boxList.appendChild(boxItem);
+      });
+      entry.appendChild(boxList);
+    }
+
+    const raw = document.createElement('div'); raw.className='raw-json'; raw.innerText = JSON.stringify(payload, null, 2);
+    const toggle = document.createElement('div'); toggle.className='json-toggle'; toggle.innerText='Show raw JSON';
+    toggle.onclick = () => { if(raw.style.display === 'block'){ raw.style.display='none'; toggle.innerText='Show raw JSON'; } else { raw.style.display='block'; toggle.innerText='Hide raw JSON'; } };
+    entry.appendChild(toggle); entry.appendChild(raw);
+    entry.addEventListener('click', ()=>{ entry.style.transform='scale(1.01)'; setTimeout(()=>entry.style.transform='',220); });
+    logEl.prepend(entry);
+    return;
+  }
+
+  // simple logs
+  const meta = document.createElement('div'); meta.className='log-meta';
+  const t = document.createElement('span'); t.innerText = new Date().toLocaleTimeString(); t.style.color='var(--text-muted)'; meta.appendChild(t);
+  const txt = document.createElement('div'); txt.innerText = typeof m === 'string' ? m : JSON.stringify(m);
+  entry.appendChild(meta); entry.appendChild(txt); logEl.prepend(entry);
+}
+
+/* overlay helpers */
+function clearOverlay(){ ctx.clearRect(0,0,overlay.width,overlay.height); }
+function setupOverlay(){ overlay.width = preview.clientWidth; overlay.height = preview.clientHeight; clearOverlay(); }
+window.addEventListener('resize', setupOverlay);
+preview.addEventListener('load', setupOverlay);
+
+/* alert with beep + optional drawer open */
+function showAlert(openDrawerOnAlert=false){
+  alertBox.classList.add('show');
+  setTimeout(()=> alertBox.classList.remove('show'), 2000);
+  if(openDrawerOnAlert) openDrawer();
+  try{
+    const actx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(); const g = actx.createGain();
+    o.connect(g); g.connect(actx.destination);
+    o.frequency.value = 880; g.gain.value = 0.12; o.type = 'sine';
+    o.start(); setTimeout(()=>{ o.stop(); actx.close().catch(()=>{}); }, 260);
+  }catch(e){}
+}
+
+/* phone control endpoints */
+startBtn.onclick = async () => {
+  statusEl.innerText = 'Starting...';
+  phoneStatus.innerText = 'Starting phone...';
+  try{
+    const res = await fetch('/start_phone_adb', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ width:1280, height:720, bitrate:'6000000' })
+    });
+    const j = await res.json();
+    if(j.started){
+      L('Phone started');
+      statusEl.innerText = 'Phone stream started';
+      phoneStatus.innerText = 'Streaming';
+      startBtn.disabled = true; stopBtn.disabled = false;
+      preview.src = '/phone_preview?ts=' + Date.now();
+      setupOverlay();
+    } else {
+      L('Start failed: ' + (j.reason || JSON.stringify(j)));
+      statusEl.innerText = 'Failed'; phoneStatus.innerText = 'Failed';
+    }
+  }catch(e){
+    L('Start phone error: ' + e);
+    statusEl.innerText = 'Error'; phoneStatus.innerText = 'Error';
+  }
+};
+
+stopBtn.onclick = async () => {
+  try{
+    const res = await fetch('/stop_phone_adb', { method:'POST' });
+    const j = await res.json();
+    L('Stopped phone: ' + JSON.stringify(j));
+    statusEl.innerText = 'Stopped'; phoneStatus.innerText = 'Stopped';
+  }catch(e){
+    L('Error stopping phone: ' + e); phoneStatus.innerText = 'Error';
+  } finally {
+    startBtn.disabled = false; stopBtn.disabled = true;
+  }
+};
+
+/* websocket for detection payloads */
+connectBtn.onclick = () => {
+  if(ws && ws.readyState === WebSocket.OPEN) return;
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  const url = `${scheme}://${location.hostname}:8000/ws_phone`;
+  try{
+    ws = new WebSocket(url);
+    ws.onopen = () => { L('WS connected'); connectBtn.disabled = true; disconnectBtn.disabled = false; statusEl.innerText='WS Connected'; phoneStatus.innerText='Connected'; };
+    ws.onmessage = (evt) => {
+      try{
+        const p = JSON.parse(evt.data);
+        if(p.alert){
+          L('ALERT:' + JSON.stringify(p.payload));
+          drawBoxes(p.payload.boxes || []);
+          showAlert(true);
+          return;
+        }
+        if(p.boxes){
+          drawBoxes(p.boxes);
+          const high = Array.isArray(p.boxes) && p.boxes.some(b=>b[5] >= 0.7);
+          if(high){
+            L('ALERT:'+JSON.stringify({ timestamp:new Date().toISOString(), max_conf: Math.max(...p.boxes.map(b=>b[5])), num_boxes:p.boxes.length, boxes:p.boxes }));
+            showAlert(true);
+          }
+        }
+      }catch(e){ console.warn('ws message parse', e); }
+    };
+    ws.onclose = () => { L('WS closed'); connectBtn.disabled = false; disconnectBtn.disabled = true; statusEl.innerText='WS Disconnected'; phoneStatus.innerText='Disconnected'; };
+    ws.onerror = () => { L('WS error'); phoneError.style.display='block'; setTimeout(()=>phoneError.style.display='none', 2000); };
+  }catch(e){
+    L('WS init failed: ' + e);
+    phoneError.style.display='block'; setTimeout(()=>phoneError.style.display='none',2000);
+  }
+};
+disconnectBtn.onclick = () => { if(ws) ws.close(); };
+
+/* draw boxes on overlay (server sends coordinates in source 1280x720) */
+function drawBoxes(boxes){
+  clearOverlay();
+  if(!boxes || boxes.length === 0) return;
+  const srcW = 1280, srcH = 720;
+  const sx = overlay.width / srcW, sy = overlay.height / srcH;
+  ctx.strokeStyle = 'lime';
+  ctx.lineWidth = Math.max(2, Math.round(Math.min(overlay.width, overlay.height) / 320));
+  ctx.font = `${Math.max(12, Math.round(overlay.width/60))}px Arial`;
+  ctx.fillStyle = 'lime';
+  boxes.forEach(b => {
+    const [x1,y1,x2,y2,cls,conf] = b;
+    ctx.strokeRect(x1*sx, y1*sy, (x2-x1)*sx, (y2-y1)*sy);
+    ctx.fillText(`${cls}:${conf.toFixed(2)}`, x1*sx + 4, Math.max(14, y1*sy + 14));
+  });
+}
+
+/* ensure overlay sized to preview */
+setupOverlay();
+
+/* small helper: don't aggressively reload preview; server should be pushing /phone_preview (MJPEG) */
+setInterval(()=>{
+  if(!document.hidden && preview.complete && preview.naturalWidth > 0){
+    // preview is alive — keep status
+    phoneStatus.innerText = phoneStatus.innerText === 'Starting phone...' ? 'Streaming' : phoneStatus.innerText;
+  } else {
+    // not loaded
+    // don't spam reload; show an error badge briefly
+  }
+}, 3000);
+
+/* expose debug helpers */
+window._phoneViewer = { L, openDrawer, closeDrawer, connectWS: () => connectBtn.click(), disconnectWS: () => disconnectBtn.click() };
+</script>
+</body>
+</html>
