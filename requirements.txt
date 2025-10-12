@@ -7,14 +7,13 @@ python-multipart==0.0.9
 # --- YOLOv8 (Ultralytics) ---
 ultralytics==8.2.102
 
-# --- Computer Vision / ML Stack (CPU wheels) ---
-# Use torch 2.8.0 CPU wheel which is compatible with newer Python versions.
-torch==2.8.0+cpu
-torchvision==0.21.0+cpu
-torchaudio==2.8.0+cpu
-# Tell pip to use PyTorch's CPU wheel index
+# --- PyTorch (MATCHED CPU WHEELS) ---
+torch==2.7.1+cpu
+torchvision==0.22.1+cpu
+torchaudio==2.7.1+cpu
 --extra-index-url https://download.pytorch.org/whl/cpu
 
+# --- CV / NumPy ---
 opencv-python==4.10.0.84
 numpy==1.26.4
 
@@ -26,7 +25,7 @@ requests==2.32.3
 psutil==6.0.0
 pyee==11.1.0
 ifaddr==0.2.0
-propcache==0.1.1
+propcache==0.4.1
 
-# --- Model Downloader (for Drive) ---
+# --- Model Downloader (Drive) ---
 gdown==5.2.0
