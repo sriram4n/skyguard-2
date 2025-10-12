@@ -1,0 +1,290 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Phone MJPEG + Overlay Client</title>
+  <style>
+    body { background:#111; color:#eee; font-family: Arial, sans-serif; padding:12px; }
+    .controls { margin-bottom:12px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    input, button { padding:6px 8px; border-radius:6px; border:1px solid #333; background:#222; color:#eee; }
+    button { cursor:pointer; background:#1f6feb; border:none; }
+    #viewer { position: relative; width: 480px; height: 854px; border:2px solid #222; border-radius:6px; overflow:hidden; background:#000; }
+    #mjpeg { width:100%; height:100%; object-fit:cover; display:block; }
+    #overlay { position:absolute; left:0; top:0; pointer-events:none; }
+    #log { margin-top:10px; background:#070707; padding:8px; border-radius:6px; height:160px; overflow:auto; border:1px solid #222; font-size:13px; }
+    #detList { margin-top:8px; background:#0b0b0b; padding:8px; border-radius:6px; border:1px solid #222; max-height:160px; overflow:auto; }
+    .alert { position: fixed; left:50%; transform:translateX(-50%); top:12px; padding:12px 20px; background:#c62828; color:white; font-weight:700; border-radius:8px; display:none; z-index:9999; box-shadow:0 6px 20px rgba(0,0,0,0.6); }
+    label { font-size:13px; color:#ccc; margin-right:6px; }
+    .small { font-size:12px; color:#aaa; }
+  </style>
+</head>
+<body>
+  <div class="alert" id="alertBox">DRONE ALERT</div>
+
+  <h2>Phone MJPEG + Overlay Client</h2>
+
+  <div class="controls">
+    <label>MJPEG URL:
+      <input id="mjpegUrl" type="text" value="http://localhost:8090/feed.mjpg" style="width:320px;">
+    </label>
+
+    <label>W:
+      <input id="capW" type="number" value="480" style="width:80px;">
+    </label>
+    <label>H:
+      <input id="capH" type="number" value="854" style="width:80px;">
+    </label>
+
+    <button id="startMjpg">Start MJPEG</button>
+    <button id="stopMjpg" disabled>Stop MJPEG</button>
+
+    <button id="connectWs">Connect WS</button>
+    <button id="disconnectWs" disabled>Disconnect WS</button>
+
+    <button id="startServer" title="ask server to start adb->ffmpeg phone capture (optional)">Start Server Stream</button>
+    <button id="stopServer" disabled>Stop Server Stream</button>
+
+    <span class="small" id="status">Status: idle</span>
+  </div>
+
+  <div id="viewer" style="width:480px;height:854px;">
+    <img id="mjpeg" src="" alt="MJPEG stream">
+    <canvas id="overlay" width="480" height="854"></canvas>
+  </div>
+
+  <div style="display:flex; gap:16px; margin-top:12px;">
+    <div style="flex:1">
+      <h4>Detections</h4>
+      <div id="detList">No detections yet.</div>
+    </div>
+    <div style="width:420px">
+      <h4>Log</h4>
+      <div id="log"></div>
+    </div>
+  </div>
+
+<script>
+/*
+  How this works:
+  - MJPEG image element plays the feed at mjpegUrl.
+  - Connect to websocket /ws_phone to receive detection JSON messages ({"boxes":[...]} or {"alert":True,...}).
+  - Boxes are drawn on the overlay canvas which is sized to match the capture width/height inputs.
+  - Optionally use Start Server Stream to call /start_phone_adb (if your server supports it).
+*/
+
+const mjpegEl = document.getElementById('mjpeg');
+const overlay = document.getElementById('overlay');
+const octx = overlay.getContext('2d');
+const mjpegUrlInput = document.getElementById('mjpegUrl');
+const capWInput = document.getElementById('capW');
+const capHInput = document.getElementById('capH');
+const startMjpgBtn = document.getElementById('startMjpg');
+const stopMjpgBtn = document.getElementById('stopMjpg');
+const connectWsBtn = document.getElementById('connectWs');
+const disconnectWsBtn = document.getElementById('disconnectWs');
+const startServerBtn = document.getElementById('startServer');
+const stopServerBtn = document.getElementById('stopServer');
+const statusSpan = document.getElementById('status');
+const logEl = document.getElementById('log');
+const detList = document.getElementById('detList');
+const alertBox = document.getElementById('alertBox');
+
+let ws = null;
+let lastBoxes = [];
+let wsConnected = false;
+
+function log(msg) {
+  const t = new Date().toISOString();
+  logEl.innerHTML = `<div style="color:#9f9">[${t}]</div><div>${msg}</div>` + logEl.innerHTML;
+}
+
+// resize viewer and overlay to capture size
+function resizeViewer() {
+  const w = parseInt(capWInput.value) || 480;
+  const h = parseInt(capHInput.value) || 854;
+  document.getElementById('viewer').style.width = w + 'px';
+  document.getElementById('viewer').style.height = h + 'px';
+  mjpegEl.style.width = w + 'px';
+  mjpegEl.style.height = h + 'px';
+  overlay.width = w;
+  overlay.height = h;
+  clearOverlay();
+}
+
+// clear overlay
+function clearOverlay() {
+  octx.clearRect(0,0, overlay.width, overlay.height);
+}
+
+// draw boxes on overlay
+function drawBoxes(boxes) {
+  clearOverlay();
+  octx.strokeStyle = "lime";
+  octx.lineWidth = 2;
+  octx.font = "14px Arial";
+  octx.fillStyle = "lime";
+  for (const b of boxes) {
+    const [x1,y1,x2,y2,cls,conf] = b;
+    octx.strokeRect(x1, y1, x2-x1, y2-y1);
+    const label = `${cls} ${conf.toFixed(2)}`;
+    octx.fillText(label, x1 + 4, Math.max(12, y1 + 14));
+  }
+}
+
+// populate det list
+function populateDetList(boxes) {
+  if (!boxes || boxes.length === 0) {
+    detList.innerHTML = "No detections.";
+    return;
+  }
+  detList.innerHTML = "";
+  boxes.forEach(b => {
+    const [x1,y1,x2,y2,cls,conf] = b;
+    const div = document.createElement('div');
+    div.style.padding = "6px";
+    div.style.borderBottom = "1px solid #222";
+    div.innerText = `cls:${cls} conf:${conf.toFixed(3)} bbox:[${x1},${y1},${x2},${y2}]`;
+    detList.appendChild(div);
+  });
+}
+
+// show big alert
+function showAlert() {
+  alertBox.style.display = 'block';
+  setTimeout(()=> alertBox.style.display = 'none', 1600);
+  try {
+    const actx = new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(); const g = actx.createGain();
+    o.connect(g); g.connect(actx.destination); g.gain.value = 0.12;
+    o.frequency.value = 880; o.start(); setTimeout(()=>o.stop(), 160);
+  } catch(e){}
+}
+
+// MJPEG controls
+startMjpgBtn.onclick = () => {
+  const url = mjpegUrlInput.value.trim();
+  if (!url) { alert("Set MJPEG URL first"); return; }
+  mjpegEl.src = url;
+  startMjpgBtn.disabled = true;
+  stopMjpgBtn.disabled = false;
+  statusSpan.innerText = "Status: MJPEG playing";
+  resizeViewer();
+  log("MJPEG started: " + url);
+};
+
+stopMjpgBtn.onclick = () => {
+  mjpegEl.src = "";
+  startMjpgBtn.disabled = false;
+  stopMjpgBtn.disabled = true;
+  statusSpan.innerText = "Status: MJPEG stopped";
+  clearOverlay();
+  log("MJPEG stopped.");
+};
+
+// WebSocket connect/disconnect
+connectWsBtn.onclick = () => {
+  if (wsConnected) return;
+  const wsUrl = `ws://${location.hostname}:8000/ws_phone`;
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => {
+    wsConnected = true;
+    connectWsBtn.disabled = true;
+    disconnectWsBtn.disabled = false;
+    statusSpan.innerText = "Status: WS connected";
+    log("Connected to " + wsUrl);
+  };
+  ws.onmessage = (evt) => {
+    // expect JSON text payload
+    // either {"alert":true, "payload":{...}} or {"boxes":[...]}
+    if (typeof evt.data === "string") {
+      let p = null;
+      try { p = JSON.parse(evt.data); } catch(e) { console.warn("Bad JSON", e); return; }
+      if (p.alert) {
+        log("ALERT: " + JSON.stringify(p.payload));
+        showAlert();
+        if (p.payload && p.payload.boxes) {
+          lastBoxes = p.payload.boxes;
+          drawBoxes(lastBoxes);
+          populateDetList(lastBoxes);
+        }
+        return;
+      }
+      if (p.boxes !== undefined) {
+        lastBoxes = p.boxes;
+        if (lastBoxes.length) {
+          drawBoxes(lastBoxes);
+          populateDetList(lastBoxes);
+        } else {
+          clearOverlay();
+          populateDetList([]);
+        }
+      }
+    } else {
+      // unexpected binary — ignore or handle if server sends JPEGs
+      // If server sends JPEG binary, you could display it as background image instead of MJPEG.
+    }
+  };
+  ws.onclose = () => {
+    wsConnected = false;
+    connectWsBtn.disabled = false;
+    disconnectWsBtn.disabled = true;
+    statusSpan.innerText = "Status: WS disconnected";
+    log("WS disconnected");
+  };
+  ws.onerror = (e) => {
+    log("WS error: " + JSON.stringify(e));
+  };
+};
+
+disconnectWsBtn.onclick = () => {
+  if (ws) ws.close();
+};
+
+// Start/Stop server stream endpoints (optional) - uses your /start_phone_adb and /stop_phone_adb
+startServerBtn.onclick = async () => {
+  const w = parseInt(capWInput.value) || 480;
+  const h = parseInt(capHInput.value) || 854;
+  const url = "/start_phone_adb";
+  try {
+    statusSpan.innerText = "Status: starting server capture...";
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({width: w, height: h, bitrate: "4000000"})
+    });
+    const j = await res.json();
+    if (j.started) {
+      log("Server started phone capture: " + JSON.stringify(j));
+      startServerBtn.disabled = true;
+      stopServerBtn.disabled = false;
+    } else {
+      log("Failed to start server capture: " + (j.reason || JSON.stringify(j)));
+    }
+  } catch (e) {
+    log("start server error: " + e);
+  }
+};
+
+stopServerBtn.onclick = async () => {
+  try {
+    const res = await fetch("/stop_phone_adb", { method: "POST" });
+    const j = await res.json();
+    if (j.stopped) {
+      log("Server stopped phone capture");
+      startServerBtn.disabled = false;
+      stopServerBtn.disabled = true;
+    } else {
+      log("Failed to stop server capture: " + (j.reason || JSON.stringify(j)));
+    }
+  } catch (e) {
+    log("stop server error: " + e);
+  }
+};
+
+// On load
+resizeViewer();
+log("Client ready. Enter MJPEG URL (example: http://localhost:8090/feed.mjpg) then Start MJPEG, then Connect WS.");
+
+</script>
+</body>
+</html>

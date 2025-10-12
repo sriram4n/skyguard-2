@@ -2,7 +2,7 @@ SkyGuard.
 A drone detection system.
 
 Find the best.pt on https://drive.google.com/file/d/1O_r1fPU53s1wvmW7EDEtE1hNk7rbmZjd/view?usp=sharing
-||| note
+
     steps to install and run:
         1. Pull the repo
         2. Download the best.pt

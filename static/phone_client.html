@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Phone Stream Client — Drone Detection</title>
+    <style>
+      body {
+        background: #111;
+        color: #eee;
+        font-family: Arial, sans-serif;
+        padding: 12px;
+      }
+      .row {
+        display: flex;
+        gap: 16px;
+        align-items: flex-start;
+      }
+      video,
+      canvas {
+        border: 2px solid #333;
+        border-radius: 6px;
+        background: #000;
+      }
+      .controls {
+        margin-bottom: 10px;
+      }
+      button {
+        padding: 8px 12px;
+        border-radius: 6px;
+        border: 0;
+        background: #1f6feb;
+        color: white;
+        cursor: pointer;
+      }
+      #alertBox {
+        position: fixed;
+        left: 50%;
+        transform: translateX(-50%);
+        top: 12px;
+        padding: 12px 20px;
+        background: #c62828;
+        color: white;
+        font-weight: 700;
+        border-radius: 8px;
+        display: none;
+        z-index: 9999;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.6);
+      }
+      #detList,
+      #statusBox {
+        background: #0b0b0b;
+        padding: 8px;
+        border-radius: 6px;
+        border: 1px solid #222;
+        max-height: 300px;
+        overflow: auto;
+      }
+      label {
+        font-size: 14px;
+        margin-right: 6px;
+      }
+      input[type="number"],
+      input[type="text"] {
+        width: 90px;
+        padding: 4px;
+        margin-right: 8px;
+        background: #222;
+        color: #eee;
+        border: 1px solid #333;
+        border-radius: 4px;
+      }
+      .small {
+        font-size: 13px;
+        color: #ccc;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="alertBox">DRONE ALERT</div>
+
+    <h2>Phone Stream Client — Drone Detection</h2>
+
+    <div class="controls">
+      <label>Width: <input id="capWidth" type="number" value="480" /></label>
+      <label>Height: <input id="capHeight" type="number" value="854" /></label>
+      <label
+        >Bitrate: <input id="capBitrate" type="text" value="4000000"
+      /></label>
+      <button id="startServerBtn">Start Phone Stream</button>
+      <button id="stopServerBtn" disabled>Stop Phone Stream</button>
+      <button id="connectWsBtn">Connect WS</button>
+      <button id="disconnectWsBtn" disabled>Disconnect WS</button>
+      <span class="small" id="statusBox">Status: idle</span>
+    </div>
+
+    <div class="row">
+      <div>
+        <canvas id="canvas" width="480" height="854"></canvas>
+        <div style="margin-top: 8px">
+          <strong>Detections</strong>
+          <div id="detList">No detections yet.</div>
+        </div>
+      </div>
+
+      <div style="width: 360px">
+        <h4>Info / Logs</h4>
+        <div
+          id="log"
+          style="
+            background: #070707;
+            padding: 8px;
+            border-radius: 6px;
+            border: 1px solid #222;
+            height: 300px;
+            overflow: auto;
+            font-size: 13px;
+          "
+        ></div>
+      </div>
+    </div>
+
+    <script>
+      const wsPhoneUrl = `ws://${location.hostname}:8000/ws_phone`;
+      const startUrl = `http://${location.hostname}:8000/start_phone_adb`;
+      const stopUrl = `http://${location.hostname}:8000/stop_phone_adb`;
+
+      const canvas = document.getElementById("canvas");
+      const ctx = canvas.getContext("2d");
+      const detList = document.getElementById("detList");
+      const logEl = document.getElementById("log");
+      const statusBox = document.getElementById("statusBox");
+      const alertBox = document.getElementById("alertBox");
+
+      const capWidthInput = document.getElementById("capWidth");
+      const capHeightInput = document.getElementById("capHeight");
+      const capBitrateInput = document.getElementById("capBitrate");
+      const startServerBtn = document.getElementById("startServerBtn");
+      const stopServerBtn = document.getElementById("stopServerBtn");
+      const connectWsBtn = document.getElementById("connectWsBtn");
+      const disconnectWsBtn = document.getElementById("disconnectWsBtn");
+
+      let ws = null;
+      let connected = false;
+
+      // log helper
+      function log(msg) {
+        const t = new Date().toISOString();
+        logEl.innerHTML =
+          `<div style="color:#9f9">[${t}]</div><div>${msg}</div>` +
+          logEl.innerHTML;
+      }
+
+      // draw empty canvas background
+      function clearCanvas() {
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+
+      // draw boxes from server payload (boxes are in server frame coordinates)
+      function drawBoxes(boxes) {
+        clearCanvas();
+        ctx.strokeStyle = "lime";
+        ctx.lineWidth = 3;
+        ctx.font = "16px Arial";
+        ctx.fillStyle = "lime";
+        for (const b of boxes) {
+          const [x1, y1, x2, y2, cls, conf] = b;
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+          const label = `${cls} ${conf.toFixed(2)}`;
+          ctx.fillText(label, x1 + 6, Math.max(y1 + 16, 18));
+        }
+      }
+
+      // populate detection list
+      function populateList(boxes) {
+        if (!boxes || boxes.length === 0) {
+          detList.innerHTML = "No detections.";
+          return;
+        }
+        detList.innerHTML = "";
+        boxes.forEach((b) => {
+          const [x1, y1, x2, y2, cls, conf] = b;
+          const div = document.createElement("div");
+          div.style.padding = "6px";
+          div.style.borderBottom = "1px solid #222";
+          div.innerText = `cls:${cls} conf:${conf.toFixed(
+            3
+          )} bbox:[${x1},${y1},${x2},${y2}]`;
+          detList.appendChild(div);
+        });
+      }
+
+      // Show big alert
+      function showAlert() {
+        alertBox.style.display = "block";
+        setTimeout(() => {
+          alertBox.style.display = "none";
+        }, 1700);
+        // optional beep
+        try {
+          const ctxA = new (window.AudioContext || window.webkitAudioContext)();
+          const o = ctxA.createOscillator();
+          const g = ctxA.createGain();
+          o.connect(g);
+          g.connect(ctxA.destination);
+          o.frequency.value = 880;
+          o.type = "sine";
+          g.gain.value = 0.15;
+          o.start();
+          setTimeout(() => o.stop(), 180);
+        } catch (e) {}
+      }
+
+      // Start server stream via POST /start_phone_adb
+      startServerBtn.onclick = async () => {
+        const w = parseInt(capWidthInput.value) || 480;
+        const h = parseInt(capHeightInput.value) || 854;
+        const br = (capBitrateInput.value || "4000000").toString();
+        try {
+          statusBox.innerText = "Status: starting...";
+          const res = await fetch(startUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ width: w, height: h, bitrate: br }),
+          });
+          const j = await res.json();
+          if (j.started) {
+            log("Phone stream started on server.");
+            statusBox.innerText = "Status: stream running";
+            startServerBtn.disabled = true;
+            stopServerBtn.disabled = false;
+            // resize canvas to capture size so boxes line up
+            canvas.width = w;
+            canvas.height = h;
+            clearCanvas();
+          } else {
+            log(
+              "Failed to start phone stream: " + (j.reason || JSON.stringify(j))
+            );
+            statusBox.innerText = "Status: failed";
+          }
+        } catch (e) {
+          log("Start stream error: " + e);
+          statusBox.innerText = "Status: error";
+        }
+      };
+
+      // Stop server stream
+      stopServerBtn.onclick = async () => {
+        try {
+          const res = await fetch(stopUrl, { method: "POST" });
+          const j = await res.json();
+          if (j.stopped) {
+            log("Phone stream stopped on server.");
+            statusBox.innerText = "Status: stopped";
+            startServerBtn.disabled = false;
+            stopServerBtn.disabled = true;
+          } else {
+            log("Failed to stop: " + (j.reason || JSON.stringify(j)));
+          }
+        } catch (e) {
+          log("Stop stream error: " + e);
+        }
+      };
+
+      // Connect WebSocket to receive JSON detection payloads
+      connectWsBtn.onclick = () => {
+        if (connected) return;
+        ws = new WebSocket(wsPhoneUrl);
+        ws.onopen = () => {
+          connected = true;
+          statusBox.innerText = "Status: WS connected";
+          connectWsBtn.disabled = true;
+          disconnectWsBtn.disabled = false;
+          log("Connected to ws_phone.");
+        };
+        ws.onmessage = (evt) => {
+          // payload is JSON
+          let p = null;
+          try {
+            p = JSON.parse(evt.data);
+          } catch (e) {
+            console.warn("bad json", e);
+            return;
+          }
+          // alert message
+          if (p.alert) {
+            log("ALERT from server! payload: " + JSON.stringify(p.payload));
+            showAlert();
+            // update history if you have /alerts
+            fetch("/alerts?limit=20")
+              .then((r) => r.json())
+              .then((ok) => {
+                /* no-op */
+              })
+              .catch(() => {});
+            // display payload boxes
+            if (p.payload && p.payload.boxes) {
+              drawBoxes(p.payload.boxes);
+              populateList(p.payload.boxes);
+            }
+            return;
+          }
+          // normal detection payload: {boxes: [...]}
+          if (p && p.boxes !== undefined) {
+            if (Array.isArray(p.boxes) && p.boxes.length > 0) {
+              drawBoxes(p.boxes);
+              populateList(p.boxes);
+            } else {
+              clearCanvas();
+              populateList([]);
+            }
+          }
+        };
+        ws.onclose = () => {
+          connected = false;
+          statusBox.innerText = "Status: WS disconnected";
+          connectWsBtn.disabled = false;
+          disconnectWsBtn.disabled = true;
+          log("WebSocket disconnected.");
+        };
+        ws.onerror = (e) => {
+          log("WS error: " + JSON.stringify(e));
+        };
+      };
+
+      // Disconnect WS
+      disconnectWsBtn.onclick = () => {
+        if (ws) ws.close();
+      };
+
+      // initialize UI
+      clearCanvas();
+      populateList([]);
+      log("Client ready. Use Start Phone Stream -> Connect WS.");
+
+      // Auto attempt to fetch existing history on load
+      fetch("/alerts?limit=10")
+        .then((r) => r.json())
+        .then((data) => {
+          log("Loaded recent alerts: " + (data.length || 0));
+        })
+        .catch(() => {});
+    </script>
+  </body>
+</html>
