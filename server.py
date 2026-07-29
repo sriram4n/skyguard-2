@@ -1,8 +1,9 @@
 # server.py
 # Unified FastAPI: phone MJPEG + phone WS + webcam WS (browser sends frames -> server runs YOLO -> returns JSON)
-import io, json, asyncio, time, sqlite3, subprocess
+import io, json, os, sys, asyncio, time, sqlite3, subprocess
+from contextlib import asynccontextmanager
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 from collections import deque
 from typing import Set, Optional
 
@@ -14,10 +15,15 @@ from pydantic import BaseModel
 
 import numpy as np
 import cv2
+import torch
 from ultralytics import YOLO
 
 # --------------- CONFIG ----------------
-MODEL_PATH = "best.pt"
+# Everything is resolved against the folder holding this file, so the server
+# works no matter which directory it was started from.
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+MODEL_PATH = BASE_DIR / "best.pt"
 IMG_SIZE = 224            # model input
 CONF = 0.35
 
@@ -40,29 +46,55 @@ PREVIEW_MAX_FPS = 8    # how often MJPEG updates
 # inference throttle (server-side)
 INFER_MAX_FPS = 4.0     # how often to run YOLO per-source (approx)
 
-DB_PATH = Path("alerts.db")
+DB_PATH = BASE_DIR / "alerts.db"
+
+# 'cuda' when a GPU build of torch is installed, otherwise 'cpu'.
+# Override with SKYGUARD_DEVICE=cpu to force CPU inference.
+DEVICE = os.environ.get("SKYGUARD_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
 # ---------------------------------------
 
-app = FastAPI()
+# load model once
+def load_model():
+    if not MODEL_PATH.exists():
+        print(
+            "\n" + "!" * 62 +
+            f"\nThe detection model is missing:\n    {MODEL_PATH}\n\n"
+            "Start SkyGuard with SkyGuard.bat (Windows) or SkyGuard.command\n"
+            "(macOS/Linux) and it will download the model for you.\n\n"
+            "To do it by hand, download best.pt from\n"
+            "    https://drive.google.com/file/d/1O_r1fPU53s1wvmW7EDEtE1hNk7rbmZjd/view\n"
+            f"and save it as {MODEL_PATH}\n" + "!" * 62 + "\n",
+            file=sys.stderr, flush=True,
+        )
+        raise SystemExit(1)
+
+    print(f"Loading YOLO model: {MODEL_PATH} (device: {DEVICE})", flush=True)
+    loaded = YOLO(str(MODEL_PATH))
+    print("Model loaded.", flush=True)
+    return loaded
+
+model = load_model()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    yield
+
+app = FastAPI(lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
-app.mount("/static", StaticFiles(directory="static"), name="static")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 @app.get("/", response_class=FileResponse)
 async def root():
-    return FileResponse("static/index.html")
+    return FileResponse(STATIC_DIR / "index.html")
 
 @app.get("/phone", response_class=FileResponse)
 async def phone_page():
-    return FileResponse("static/phone.html")
+    return FileResponse(STATIC_DIR / "phone.html")
 
 @app.get("/webcam", response_class=FileResponse)
 async def webcam_page():
-    return FileResponse("static/webcam.html")
-
-# load model once
-print("Loading YOLO model:", MODEL_PATH)
-model = YOLO(MODEL_PATH)
-print("Model loaded.")
+    return FileResponse(STATIC_DIR / "webcam.html")
 
 # simple sqlite helpers for alert history (same as before)
 def _init_db_sync():
@@ -100,10 +132,6 @@ def _get_recent_alerts_sync(limit: int):
     return out
 async def get_recent_alerts(limit: int = 50):
     return await asyncio.to_thread(_get_recent_alerts_sync, limit)
-
-@app.on_event("startup")
-async def startup():
-    await init_db()
 
 # ----------------- Phone (ADB) preview + detector broadcast -----------------
 _phone_task: Optional[asyncio.Task] = None
@@ -175,7 +203,7 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
 
             # run inference on full frame in thread
             try:
-                results = await asyncio.to_thread(lambda: model.predict(source=frame, imgsz=IMG_SIZE, conf=CONF, device='cpu'))
+                results = await asyncio.to_thread(lambda: model.predict(source=frame, imgsz=IMG_SIZE, conf=CONF, device=DEVICE))
                 res = results[0]
             except Exception as e:
                 print("Phone inference error:", e); res=None
@@ -216,7 +244,7 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
                 if len(_PHONE_ALERT_DEQUE)==ALERT_FRAMES and all(c>=ALERT_CONF for c in _PHONE_ALERT_DEQUE):
                     if time.time() - _PHONE_LAST_ALERT_TS > ALERT_COOLDOWN:
                         _PHONE_LAST_ALERT_TS = time.time()
-                        alert_payload = {"timestamp":datetime.utcnow().isoformat()+"Z","max_conf":max_conf,"num_boxes":len(detections),"boxes":detections,"frame_w":width,"frame_h":height}
+                        alert_payload = {"timestamp":datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),"max_conf":max_conf,"num_boxes":len(detections),"boxes":detections,"frame_w":width,"frame_h":height}
                         asyncio.create_task(_broadcast_json_to_phone_clients({"alert":True,"payload":alert_payload}))
                         # optionally save to DB
                         try: asyncio.create_task(insert_alert({"timestamp":alert_payload["timestamp"], "max_conf":max_conf, "num_boxes":len(detections), "boxes":detections}))
@@ -291,7 +319,7 @@ async def inference_worker_ws(model, frame_queue: asyncio.Queue, result_queue: a
 
         # inference (run in thread)
         try:
-            results = await asyncio.to_thread(lambda: model.predict(source=frame, imgsz=IMG_SIZE, conf=CONF, device='cpu'))
+            results = await asyncio.to_thread(lambda: model.predict(source=frame, imgsz=IMG_SIZE, conf=CONF, device=DEVICE))
             res = results[0] if isinstance(results, (list,tuple)) else results
         except Exception as e:
             await result_queue.put({"boxes":[],"error":str(e)}); continue
@@ -369,7 +397,7 @@ async def ws_webcam(ws: WebSocket):
                     now=time.time()
                     if should_alert and (now - last_alert_time >= ALERT_COOLDOWN):
                         last_alert_time = now
-                        payload = {"timestamp": datetime.utcnow().isoformat()+"Z", "max_conf": float(max_conf), "num_boxes": int(len(boxes)), "boxes": boxes}
+                        payload = {"timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "max_conf": float(max_conf), "num_boxes": int(len(boxes)), "boxes": boxes}
                         try:
                             asyncio.create_task(insert_alert(payload))
                         except: pass
