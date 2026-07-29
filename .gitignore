@@ -1,2 +1,13 @@
+# model weights (downloaded automatically by the launcher)
 *.pt
-__pycache__
+*.pt.part
+
+# virtual environment created by the launcher
+.venv/
+
+# python bytecode
+__pycache__/
+*.pyc
+
+# editor scratch files
+tempCodeRunnerFile.py

@@ -1,31 +1,37 @@
+# SkyGuard dependencies.
+#
+# Run SkyGuard.bat (Windows) or SkyGuard.command (macOS/Linux) instead of
+# installing these by hand - the launcher builds the venv and picks the right
+# PyTorch build for your machine.
+#
+# Version ranges rather than exact pins: the old exact pins had no wheels on
+# newer Python versions, so pip tried to compile them from source and failed.
+
 # --- FastAPI + Server ---
-fastapi==0.115.0
-uvicorn[standard]==0.30.6
-pydantic==2.9.2
-python-multipart==0.0.9
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+pydantic>=2.9,<3.0
+python-multipart>=0.0.9
 
 # --- YOLOv8 (Ultralytics) ---
-ultralytics==8.2.102
+ultralytics>=8.2,<9.0
 
-# --- PyTorch (MATCHED CPU WHEELS) ---
-torch==2.7.1+cpu
-torchvision==0.22.1+cpu
-torchaudio==2.7.1+cpu
---extra-index-url https://download.pytorch.org/whl/cpu
+# --- PyTorch ---
+# The launcher installs these first: from PyTorch's CPU index on Linux, and
+# from its CUDA index when started with --gpu.
+torch>=2.4
+torchvision>=0.19
 
 # --- CV / NumPy ---
-opencv-python==4.10.0.84
-numpy==1.26.4
+opencv-python>=4.10
+numpy>=1.26
 
 # --- Async / Networking ---
-aiofiles==24.1.0
-requests==2.32.3
+aiofiles>=24.1
+requests>=2.32
 
 # --- Misc / System Tools ---
-psutil==6.0.0
-pyee==11.1.0
-ifaddr==0.2.0
-propcache==0.4.1
+psutil>=6.0
 
-# --- Model Downloader (Drive) ---
-gdown==5.2.0
+# --- Model downloader (Google Drive) ---
+gdown>=5.2

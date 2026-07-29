@@ -3,15 +3,17 @@ from ultralytics import YOLO
 import cv2
 import time
 import math
+from pathlib import Path
 
 # Config
-MODEL_PATH = "best.pt"   # put your best.pt here
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = str(BASE_DIR / "best.pt")   # resolved so the script runs from any directory
 WEBCAM_INDEX = 0         # change to 1/2 if external cam
 IMG_SIZE = 640
 CONF = 0.25
 SHOW = True              # set False to run headless
 SAVE_OUTPUT = False      # set True to save to 'output.mp4'
-OUT_PATH = "runs/detect/webcam_output.mp4"
+OUT_PATH = str(BASE_DIR / "runs" / "detect" / "webcam_output.mp4")
 
 def main():
     model = YOLO(MODEL_PATH)
@@ -26,6 +28,7 @@ def main():
         fps = cap.get(cv2.CAP_PROP_FPS) or 20.0
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        Path(OUT_PATH).parent.mkdir(parents=True, exist_ok=True)
         writer = cv2.VideoWriter(OUT_PATH, fourcc, fps, (w, h))
 
     prev_time = time.time()

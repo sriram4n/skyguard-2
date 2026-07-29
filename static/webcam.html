@@ -722,7 +722,10 @@
           wsBtn.innerText = "Connect WS";
           return;
         }
-        ws = new WebSocket(`ws://${location.hostname}:8000/ws_webcam`);
+        // location.host keeps whatever port the page was served on, so the
+        // launcher is free to fall back to 8001+ when 8000 is already taken.
+        const wsScheme = location.protocol === 'https:' ? 'wss' : 'ws';
+        ws = new WebSocket(`${wsScheme}://${location.host}/ws_webcam`);
         ws.binaryType = "arraybuffer";
         ws.onopen = () => {
           L("WS connected");

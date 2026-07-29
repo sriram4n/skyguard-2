@@ -4,9 +4,11 @@ import statistics
 import gc
 import torch
 import sys
+from pathlib import Path
 
 # ===== EDIT THESE =====
-MODEL_PATH = "best.pt"
+# Resolved against this file's folder, so the script runs from any directory.
+MODEL_PATH = str(Path(__file__).resolve().parent / "best.pt")
 INPUT_SHAPE = (1, 3, 640, 640)  # typical YOLO input; adjust if different
 WARMUP_ITERS = 3
 MEASURE_ITERS = 10
