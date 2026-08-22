@@ -398,7 +398,7 @@
             <input
               id="sendFps"
               type="number"
-              value="6"
+              value="3"
               min="1"
               max="24"
               style="width: 60px"
@@ -687,8 +687,12 @@
           await new Promise((r) => (videoEl.onplaying = r));
           setupOverlay();
           captureCanvas = document.createElement("canvas");
-          captureCanvas.width = 640;
-          captureCanvas.height = 360;
+          // Send the camera's full resolution, not a half-size copy. The server
+          // crops the zoom region out of whatever arrives here, so anything
+          // thrown away now cannot be recovered later. Over loopback the extra
+          // bandwidth costs nothing.
+          captureCanvas.width = videoEl.videoWidth || 1280;
+          captureCanvas.height = videoEl.videoHeight || 720;
           captureCtx = captureCanvas.getContext("2d");
           stopBtn.disabled = false;
           status.innerText = "Running";
@@ -817,7 +821,10 @@
                 });
               },
               "image/jpeg",
-              0.6
+              // Higher quality than before: JPEG artefacts on a drone a few
+              // pixels across are exactly the detail the zoom pass is trying
+              // to read.
+              0.72
             );
           } catch (e) {
             console.warn("capture err", e);

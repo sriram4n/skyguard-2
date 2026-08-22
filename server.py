@@ -18,6 +18,8 @@ import cv2
 import torch
 from ultralytics import YOLO
 
+import zoom
+
 # --------------- CONFIG ----------------
 # Everything is resolved against the folder holding this file, so the server
 # works no matter which directory it was started from.
@@ -26,6 +28,24 @@ STATIC_DIR = BASE_DIR / "static"
 MODEL_PATH = BASE_DIR / "best.pt"
 IMG_SIZE = 224            # model input
 CONF = 0.35
+
+# --- foveated second look ---------------------------------------------------
+# One extra inference per cycle, spent on a small region cropped out of the
+# full-resolution frame. See zoom.py for why the crop keeps the frame's aspect
+# ratio and why the patrol grid is square.
+ZOOM_ENABLED = True
+# The zoom pass runs at a larger input than the wide pass. Measured on this
+# machine: a 3x3 patrol reliably finds a 16px target at 320 but only a 22px one
+# at 224, against 36px for the wide pass alone - and 320 costs about a tenth
+# more than 224 on the small crop, not the half again it costs on a full frame.
+ZOOM_IMGSZ = 320
+ZOOM_CONF_LOW = 0.15      # re-inspect detections above this...
+ZOOM_CONF_HIGH = 0.70     # ...and below this
+ZOOM_PAD = 2.2            # crop at least this many times the detection's size
+SWEEP_ENABLED = True      # patrol the frame when nothing was detected at all
+SWEEP_GRID = 3            # NxN patrol tiles
+SWEEP_OVERLAP = 0.15
+SWEEP_CONF = 0.50         # a patrol-only find has no corroboration, so it needs more
 
 # alerts
 ALERT_CONF = 0.65
@@ -44,7 +64,9 @@ PREVIEW_JPEG_QUALITY = 60
 PREVIEW_MAX_FPS = 8    # how often MJPEG updates
 
 # inference throttle (server-side)
-INFER_MAX_FPS = 4.0     # how often to run YOLO per-source (approx)
+# A cycle is now two inferences - the wide pass plus one zoom pass - so it needs
+# roughly twice the budget it used to.
+INFER_MAX_FPS = 3.0     # how often to run YOLO per-source (approx)
 
 DB_PATH = BASE_DIR / "alerts.db"
 
@@ -74,6 +96,86 @@ def load_model():
     return loaded
 
 model = load_model()
+
+# ----------------- detection ------------------------------------------------
+def _boxes_from(res, min_conf=0.0):
+    """Detections as [x1, y1, x2, y2, cls, conf].
+
+    Pulls the whole batch across in one transfer; the previous code did a
+    separate .cpu() call for every single box.
+    """
+    out = []
+    boxes = getattr(res, "boxes", None)
+    if boxes is None or len(boxes) == 0:
+        return out
+    data = boxes.data
+    data = data.cpu().numpy() if hasattr(data, "cpu") else np.asarray(data)
+    for row in data:
+        conf = float(row[4])
+        if conf < min_conf:
+            continue
+        out.append([int(row[0]), int(row[1]), int(row[2]), int(row[3]),
+                    int(row[5]) if len(row) > 5 else 0, round(conf, 3)])
+    return out
+
+
+async def detect(frame, imgsz=IMG_SIZE, conf=CONF):
+    """One inference, off the event loop.
+
+    verbose=False matters: without it ultralytics prints a line for every single
+    frame, which on a 3 fps stream is a line every third of a second.
+    """
+    def _run():
+        return model.predict(source=frame, imgsz=imgsz, conf=conf,
+                             device=DEVICE, verbose=False)
+    results = await asyncio.to_thread(_run)
+    res = results[0] if isinstance(results, (list, tuple)) else results
+    return _boxes_from(res)
+
+
+async def zoom_pass(frame, dets, planner, source=""):
+    """Take a closer look at one region of ``frame``.
+
+    Returns the merged detections and a small dict describing what happened, so
+    the browser can be told about it later. Exactly one extra inference, always,
+    so the cost of a cycle stays predictable.
+    """
+    if not ZOOM_ENABLED or planner is None or frame is None:
+        return dets, None
+    height, width = frame.shape[:2]
+    picked = planner.next_roi(dets, width, height)
+    if picked is None:
+        return dets, None
+
+    rect, reason = picked
+    x1, y1, x2, y2 = rect
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0:
+        return dets, None
+
+    started = time.time()
+    # A patrol find stands alone, so it has to clear a higher bar than one that
+    # is confirming something the wide pass already saw.
+    floor = SWEEP_CONF if reason == "patrol" else CONF
+    found = await detect(crop, imgsz=ZOOM_IMGSZ, conf=floor)
+    mapped = zoom.map_back(found, rect, crop.shape[1], crop.shape[0])
+    merged = zoom.merge(dets, mapped)
+
+    gain = zoom.detail_gain(x2 - x1, width, IMG_SIZE, ZOOM_IMGSZ)
+    info = {
+        "rect": [x1, y1, x2, y2],
+        "reason": reason,
+        "gain": round(gain, 1),
+        "found": len(mapped),
+        "new": len(merged) - len(dets),
+        "ms": int((time.time() - started) * 1000),
+    }
+    if info["new"] > 0:
+        best = max(d[5] for d in mapped)
+        print(f"[{source}] zoom {reason} {gain:.1f}x -> {info['new']} new "
+              f"(conf {best:.2f}, {info['ms']}ms)", flush=True)
+    return merged, info
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -142,6 +244,11 @@ _PHONE_LAST_ALERT_TS = 0.0
 _latest_phone_jpeg = None
 _latest_phone_jpeg_lock = asyncio.Lock()
 _latest_phone_event = asyncio.Event()
+_phone_zoom = zoom.ZoomPlanner(
+    target_w=ZOOM_IMGSZ, pad=ZOOM_PAD,
+    conf_low=ZOOM_CONF_LOW, conf_high=ZOOM_CONF_HIGH,
+    grid=SWEEP_GRID, overlap=SWEEP_OVERLAP, patrol=SWEEP_ENABLED,
+)
 
 async def _broadcast_json_to_phone_clients(payload: dict):
     if not _phone_clients: return
@@ -160,6 +267,7 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
     _phone_running = True
     _PHONE_ALERT_DEQUE = deque(maxlen=ALERT_FRAMES)
     _PHONE_LAST_ALERT_TS = 0.0
+    _phone_zoom.reset()
 
     adb_cmd = ["adb", "exec-out", "screenrecord", "--output-format=h264", "--size", f"{width}x{height}", "--bit-rate", bitrate, "-"]
     ffmpeg_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-f", "image2pipe", "-pix_fmt", "bgr24", "-vcodec", "rawvideo", "pipe:1"]
@@ -201,22 +309,16 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
                 await asyncio.sleep(0); continue
             _phone_loop._last_infer_ts = now
 
-            # run inference on full frame in thread
+            # wide pass over the whole frame, then one closer look at the region
+            # most worth it. The crop comes from this full-resolution frame, so
+            # the zoom sees pixels the wide pass threw away.
+            zoom_info = None
             try:
-                results = await asyncio.to_thread(lambda: model.predict(source=frame, imgsz=IMG_SIZE, conf=CONF, device=DEVICE))
-                res = results[0]
+                detections = await detect(frame, imgsz=IMG_SIZE, conf=CONF)
+                detections, zoom_info = await zoom_pass(frame, detections, _phone_zoom, "phone")
             except Exception as e:
-                print("Phone inference error:", e); res=None
-
-            detections=[]
-            if res and hasattr(res, "boxes") and res.boxes is not None:
-                for box in res.boxes:
-                    try:
-                        xyxy = box.xyxy.cpu().numpy().astype(int)[0].tolist()
-                        confv = float(box.conf.cpu().numpy()); cls = int(box.cls.cpu().numpy())
-                    except Exception:
-                        xyxy = np.array(box.xyxy).astype(int)[0].tolist(); confv=float(getattr(box,'conf',0.0)); cls=int(getattr(box,'cls',0))
-                    detections.append([int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3]), int(cls), float(round(confv,3))])
+                print("Phone inference error:", e)
+                detections = []
 
             # draw boxes on a copy for MJPEG
             try:
@@ -233,7 +335,7 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
 
             # non-blocking broadcast JSON
             try:
-                asyncio.create_task(_broadcast_json_to_phone_clients({"boxes": detections, "frame_w": width, "frame_h": height, "ts": time.time()}))
+                asyncio.create_task(_broadcast_json_to_phone_clients({"boxes": detections, "frame_w": width, "frame_h": height, "ts": time.time(), "zoom": zoom_info}))
             except Exception:
                 pass
 
@@ -310,6 +412,12 @@ async def phone_preview():
 # ----------------- Webcam WS (browser sends JPEG frames) -----------------
 # For each websocket client we create a frame_queue and inference worker similar to the webcam flow used earlier.
 async def inference_worker_ws(model, frame_queue: asyncio.Queue, result_queue: asyncio.Queue):
+    # One planner per connection, so each browser keeps its own patrol position.
+    planner = zoom.ZoomPlanner(
+        target_w=ZOOM_IMGSZ, pad=ZOOM_PAD,
+        conf_low=ZOOM_CONF_LOW, conf_high=ZOOM_CONF_HIGH,
+        grid=SWEEP_GRID, overlap=SWEEP_OVERLAP, patrol=SWEEP_ENABLED,
+    )
     while True:
         frame = await frame_queue.get()
         # drain to latest
@@ -317,23 +425,13 @@ async def inference_worker_ws(model, frame_queue: asyncio.Queue, result_queue: a
             try: frame = frame_queue.get_nowait()
             except asyncio.QueueEmpty: break
 
-        # inference (run in thread)
         try:
-            results = await asyncio.to_thread(lambda: model.predict(source=frame, imgsz=IMG_SIZE, conf=CONF, device=DEVICE))
-            res = results[0] if isinstance(results, (list,tuple)) else results
+            detections = await detect(frame, imgsz=IMG_SIZE, conf=CONF)
+            detections, zoom_info = await zoom_pass(frame, detections, planner, "webcam")
         except Exception as e:
             await result_queue.put({"boxes":[],"error":str(e)}); continue
 
-        detections=[]
-        if hasattr(res,"boxes") and res.boxes is not None:
-            for box in res.boxes:
-                try:
-                    xyxy = box.xyxy.cpu().numpy().astype(int)[0].tolist()
-                    confv = float(box.conf.cpu().numpy()); cls = int(box.cls.cpu().numpy())
-                except:
-                    xyxy = np.array(box.xyxy).astype(int)[0].tolist(); confv=float(getattr(box,'conf',0.0)); cls=int(getattr(box,'cls',0))
-                detections.append([int(xyxy[0]),int(xyxy[1]),int(xyxy[2]),int(xyxy[3]),int(cls),float(round(confv,3))])
-        await result_queue.put({"boxes":detections,"ts":time.time()})
+        await result_queue.put({"boxes":detections,"ts":time.time(),"zoom":zoom_info})
 
 @app.websocket("/ws_webcam")
 async def ws_webcam(ws: WebSocket):
@@ -385,7 +483,7 @@ async def ws_webcam(ws: WebSocket):
                 if res is not None:
                     boxes = res.get("boxes", [])
                     # send JSON
-                    await ws.send_text(json.dumps({"boxes": boxes, "frame_w": last_w, "frame_h": last_h, "ts": res.get("ts", time.time())}))
+                    await ws.send_text(json.dumps({"boxes": boxes, "frame_w": last_w, "frame_h": last_h, "ts": res.get("ts", time.time()), "zoom": res.get("zoom")}))
                     # alert debounce
                     max_conf=0.0
                     for b in boxes:
