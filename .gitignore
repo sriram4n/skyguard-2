@@ -14,3 +14,6 @@ tempCodeRunnerFile.py
 
 # detection snapshots saved by evidence.py (runtime output, not source)
 logs/
+
+# email settings - contains an SMTP app password, never commit
+notify.json

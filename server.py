@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from collections import deque
 from typing import Set, Optional
 
-from fastapi import FastAPI, WebSocket, UploadFile, File, HTTPException
+from fastapi import FastAPI, WebSocket, UploadFile, File, HTTPException, Request
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -20,6 +20,7 @@ from ultralytics import YOLO
 
 import zoom
 import evidence
+import notify
 
 # --------------- CONFIG ----------------
 # Everything is resolved against the folder holding this file, so the server
@@ -176,6 +177,35 @@ async def zoom_pass(frame, dets, planner, source=""):
         print(f"[{source}] zoom {reason} {gain:.1f}x -> {info['new']} new "
               f"(conf {best:.2f}, {info['ms']}ms)", flush=True)
     return merged, info
+
+
+def _maybe_email(alert: dict, snapshot):
+    """Send one alert email, if email alerts are armed.
+
+    notify.claim() disarms before we send, so two sources alerting at the same
+    moment cannot both get through. The send itself happens on a worker thread
+    - SMTP can take seconds and must never hold up detection - and a failure
+    puts the arming back rather than silently swallowing it.
+    """
+    try:
+        if not notify.claim():
+            return
+    except Exception:
+        return
+
+    async def _run():
+        try:
+            await asyncio.to_thread(notify.send_alert, alert, snapshot)
+            print("[notify] emailed alert ({:.0%}) - now disarmed".format(
+                alert.get("max_conf") or 0.0), flush=True)
+        except Exception as exc:
+            notify.rearm(str(exc))
+            print("[notify] email failed, staying armed: {}".format(exc), flush=True)
+
+    try:
+        asyncio.create_task(_run())
+    except Exception:
+        notify.rearm("could not schedule the send")
 
 
 @asynccontextmanager
@@ -359,6 +389,7 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
                         snapshot = await asyncio.to_thread(evidence.save_snapshot, frame, detections, "phone", max_conf)
                         alert_payload = {"timestamp":datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),"max_conf":max_conf,"num_boxes":len(detections),"boxes":detections,"frame_w":width,"frame_h":height,"snapshot":snapshot}
                         asyncio.create_task(_broadcast_json_to_phone_clients({"alert":True,"payload":alert_payload}))
+                        _maybe_email({**alert_payload, "source": "phone"}, snapshot)
                         # optionally save to DB
                         try: asyncio.create_task(insert_alert({"timestamp":alert_payload["timestamp"], "max_conf":max_conf, "num_boxes":len(detections), "boxes":detections, "snapshot":snapshot, "source":"phone"}))
                         except: pass
@@ -511,6 +542,7 @@ async def ws_webcam(ws: WebSocket):
                         try:
                             asyncio.create_task(insert_alert({**payload, "source": "webcam"}))
                         except: pass
+                        _maybe_email({**payload, "source": "webcam"}, snapshot)
                         try:
                             await ws.send_text(json.dumps({"alert": True, "payload": payload}))
                         except: pass
@@ -642,3 +674,75 @@ async def logs_page(limit: int = 60, source: str = ""):
     if source in ("phone", "webcam"):
         rows = [r for r in rows if r.get("source") == source]
     return HTMLResponse(_logs_html(rows, source, limit))
+
+
+# ----------------- email alerts ---------------------------------------------
+def _require_local(request: Request) -> None:
+    """Settings are localhost-only.
+
+    The server binds 0.0.0.0 by default so a phone on the same wifi can reach
+    the video pages. Without this guard, anyone on that network could change who
+    receives the alert emails or fire test messages. The dashboard is used on
+    the machine running SkyGuard, so this costs nothing.
+    """
+    host = (request.client.host if request.client else "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"):
+        raise HTTPException(
+            status_code=403,
+            detail="Email settings can only be changed from the computer running SkyGuard.",
+        )
+
+
+class NotifySettings(BaseModel):
+    enabled: Optional[bool] = None
+    recipients: Optional[list] = None
+    smtp_host: Optional[str] = None
+    smtp_port: Optional[int] = None
+    smtp_user: Optional[str] = None
+    smtp_password: Optional[str] = None
+    from_name: Optional[str] = None
+
+
+class ArmRequest(BaseModel):
+    armed: bool = True
+
+
+@app.get("/settings", response_class=FileResponse)
+async def settings_page():
+    return FileResponse(STATIC_DIR / "settings.html")
+
+
+@app.get("/api/notify")
+async def notify_get(request: Request):
+    _require_local(request)
+    return notify.public_config()
+
+
+@app.post("/api/notify")
+async def notify_set(request: Request, body: NotifySettings):
+    _require_local(request)
+    changes = {k: v for k, v in body.model_dump().items() if v is not None}
+    return notify.update(changes)
+
+
+@app.post("/api/notify/arm")
+async def notify_arm(request: Request, body: ArmRequest):
+    _require_local(request)
+    cfg = notify.public_config()
+    if body.armed and not cfg.get("configured"):
+        raise HTTPException(
+            status_code=400,
+            detail="Add a recipient and your SMTP details before arming.",
+        )
+    return notify.set_armed(body.armed)
+
+
+@app.post("/api/notify/test")
+async def notify_test(request: Request):
+    _require_local(request)
+    try:
+        await asyncio.to_thread(notify.send_test)
+    except Exception as exc:
+        # the real SMTP error is far more useful than a generic failure
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+    return {"ok": True, "config": notify.public_config()}
