@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 from collections import deque
 from typing import Set, Optional
 
-from fastapi import FastAPI, WebSocket, UploadFile, File
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from fastapi import FastAPI, WebSocket, UploadFile, File, HTTPException
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -19,6 +19,7 @@ import torch
 from ultralytics import YOLO
 
 import zoom
+import evidence
 
 # --------------- CONFIG ----------------
 # Everything is resolved against the folder holding this file, so the server
@@ -211,6 +212,13 @@ def _init_db_sync():
         boxes_json TEXT
     )
     """)
+    # additive migration: the alerts.db already in this project predates these
+    # two columns, so ALTER TABLE rather than assume a fresh database.
+    existing_cols = {row[1] for row in c.execute("PRAGMA table_info(alerts)")}
+    if "snapshot" not in existing_cols:
+        c.execute("ALTER TABLE alerts ADD COLUMN snapshot TEXT")
+    if "source" not in existing_cols:
+        c.execute("ALTER TABLE alerts ADD COLUMN source TEXT")
     conn.commit()
     conn.close()
 async def init_db():
@@ -219,18 +227,20 @@ async def insert_alert(payload: dict):
     def _ins(p):
         conn = sqlite3.connect(DB_PATH)
         c = conn.cursor()
-        c.execute("INSERT INTO alerts (ts, max_conf, num_boxes, boxes_json) VALUES (?,?,?,?)",
-                  (p.get("timestamp"), p.get("max_conf"), p.get("num_boxes"), json.dumps(p.get("boxes", []))))
+        c.execute("INSERT INTO alerts (ts, max_conf, num_boxes, boxes_json, snapshot, source) VALUES (?,?,?,?,?,?)",
+                  (p.get("timestamp"), p.get("max_conf"), p.get("num_boxes"), json.dumps(p.get("boxes", [])),
+                   p.get("snapshot"), p.get("source")))
         conn.commit(); conn.close()
     await asyncio.to_thread(_ins, payload)
 def _get_recent_alerts_sync(limit: int):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("SELECT id, ts, max_conf, num_boxes, boxes_json FROM alerts ORDER BY id DESC LIMIT ?", (limit,))
+    c.execute("SELECT id, ts, max_conf, num_boxes, boxes_json, snapshot, source FROM alerts ORDER BY id DESC LIMIT ?", (limit,))
     rows = c.fetchall(); conn.close()
     out = []
     for r in rows:
-        out.append({"id": r[0], "timestamp": r[1], "max_conf": r[2], "num_boxes": r[3], "boxes": json.loads(r[4]) if r[4] else []})
+        out.append({"id": r[0], "timestamp": r[1], "max_conf": r[2], "num_boxes": r[3],
+                     "boxes": json.loads(r[4]) if r[4] else [], "snapshot": r[5], "source": r[6]})
     return out
 async def get_recent_alerts(limit: int = 50):
     return await asyncio.to_thread(_get_recent_alerts_sync, limit)
@@ -346,10 +356,11 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
                 if len(_PHONE_ALERT_DEQUE)==ALERT_FRAMES and all(c>=ALERT_CONF for c in _PHONE_ALERT_DEQUE):
                     if time.time() - _PHONE_LAST_ALERT_TS > ALERT_COOLDOWN:
                         _PHONE_LAST_ALERT_TS = time.time()
-                        alert_payload = {"timestamp":datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),"max_conf":max_conf,"num_boxes":len(detections),"boxes":detections,"frame_w":width,"frame_h":height}
+                        snapshot = await asyncio.to_thread(evidence.save_snapshot, frame, detections, "phone", max_conf)
+                        alert_payload = {"timestamp":datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),"max_conf":max_conf,"num_boxes":len(detections),"boxes":detections,"frame_w":width,"frame_h":height,"snapshot":snapshot}
                         asyncio.create_task(_broadcast_json_to_phone_clients({"alert":True,"payload":alert_payload}))
                         # optionally save to DB
-                        try: asyncio.create_task(insert_alert({"timestamp":alert_payload["timestamp"], "max_conf":max_conf, "num_boxes":len(detections), "boxes":detections}))
+                        try: asyncio.create_task(insert_alert({"timestamp":alert_payload["timestamp"], "max_conf":max_conf, "num_boxes":len(detections), "boxes":detections, "snapshot":snapshot, "source":"phone"}))
                         except: pass
             except Exception:
                 pass
@@ -431,7 +442,7 @@ async def inference_worker_ws(model, frame_queue: asyncio.Queue, result_queue: a
         except Exception as e:
             await result_queue.put({"boxes":[],"error":str(e)}); continue
 
-        await result_queue.put({"boxes":detections,"ts":time.time(),"zoom":zoom_info})
+        await result_queue.put({"boxes":detections,"ts":time.time(),"zoom":zoom_info,"frame":frame})
 
 @app.websocket("/ws_webcam")
 async def ws_webcam(ws: WebSocket):
@@ -495,9 +506,10 @@ async def ws_webcam(ws: WebSocket):
                     now=time.time()
                     if should_alert and (now - last_alert_time >= ALERT_COOLDOWN):
                         last_alert_time = now
-                        payload = {"timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "max_conf": float(max_conf), "num_boxes": int(len(boxes)), "boxes": boxes}
+                        snapshot = await asyncio.to_thread(evidence.save_snapshot, res.get("frame"), boxes, "webcam", max_conf)
+                        payload = {"timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "max_conf": float(max_conf), "num_boxes": int(len(boxes)), "boxes": boxes, "snapshot": snapshot}
                         try:
-                            asyncio.create_task(insert_alert(payload))
+                            asyncio.create_task(insert_alert({**payload, "source": "webcam"}))
                         except: pass
                         try:
                             await ws.send_text(json.dumps({"alert": True, "payload": payload}))
@@ -532,3 +544,101 @@ async def ws_webcam(ws: WebSocket):
 async def alerts(limit: int = 50):
     rows = await get_recent_alerts(limit)
     return rows
+
+
+# ----------------- detection logs (saved snapshots) -------------------------
+@app.get("/logs/img/{relpath:path}")
+async def logs_image(relpath: str):
+    path = evidence.resolve(relpath)
+    if path is None:
+        raise HTTPException(status_code=404, detail="no such snapshot")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+def _logs_html(rows: list, source: str, limit: int) -> str:
+    import html as _html
+
+    def tab(label, value):
+        active = ' style="background:rgba(63,185,255,.18);border-color:#3fb9ff;color:#cdeaff"' if source == value else ""
+        href = f"/logs?limit={limit}" + (f"&source={value}" if value else "")
+        return f'<a class="tab" href="{href}"{active}>{label}</a>'
+
+    def card(r):
+        conf = r["max_conf"] or 0
+        conf_pct = f"{conf * 100:.0f}%"
+        conf_colour = "#7CFC00" if conf >= 0.85 else "#FFD54F" if conf >= 0.7 else "#FF8A65"
+        src = _html.escape(r.get("source") or "legacy")
+        when = _html.escape(r.get("timestamp") or "")
+        boxes = r.get("num_boxes", 0)
+        if r.get("snapshot"):
+            img_url = "/logs/img/" + r["snapshot"]
+            media = '<a href="' + img_url + '" target="_blank"><img src="' + img_url + '" loading="lazy" alt="detection snapshot"></a>'
+        else:
+            media = '<div class="noimg">no image saved<br><span>(from before snapshots were added)</span></div>'
+        parts = [
+            '<div class="card">',
+            media,
+            '<div class="meta">',
+            '<span class="badge" style="background:' + conf_colour + '">' + conf_pct + '</span>',
+            '<span class="src">' + src + '</span>',
+            '<span class="boxes">' + str(boxes) + (' box' if boxes == 1 else ' boxes') + '</span>',
+            '</div>',
+            '<div class="when">' + when + '</div>',
+            '</div>',
+        ]
+        return "".join(parts)
+
+    body = "".join(card(r) for r in rows) if rows else (
+        '<p class="empty">No detections logged yet. Run phone or webcam mode '
+        'and let something trigger an alert.</p>'
+    )
+
+    style = (
+        ':root { --glass-bg: rgba(255,255,255,0.05); --glass-border: rgb(24,29,34); --text-muted:#aaa; } '
+        'body { background:#111; color:#eee; font-family: Arial, Helvetica, sans-serif; margin:0; padding:24px; } '
+        'h1 { margin:0 0 4px; font-size:22px; } '
+        '.sub { color:var(--text-muted); font-size:13px; margin-bottom:18px; } '
+        '.sub a { color:#9ec4ff; text-decoration:none; } '
+        '.tabs { display:flex; gap:8px; margin-bottom:20px; flex-wrap:wrap; } '
+        '.tab { padding:8px 14px; border-radius:8px; background:var(--glass-bg); border:1px solid var(--glass-border); '
+        'color:#fff; text-decoration:none; font-size:13px; font-weight:600; } '
+        '.tab:hover { background:rgba(255,255,255,0.1); } '
+        '.grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); gap:16px; } '
+        '.card { background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.06); border-radius:10px; '
+        'overflow:hidden; box-shadow:0 2px 10px rgba(0,0,0,0.4); } '
+        '.card img { width:100%; height:160px; object-fit:cover; display:block; background:#000; } '
+        '.noimg { width:100%; height:160px; display:flex; align-items:center; justify-content:center; text-align:center; '
+        'color:var(--text-muted); font-size:12px; padding:10px; box-sizing:border-box; } '
+        '.noimg span { font-size:11px; opacity:0.7; } '
+        '.meta { display:flex; align-items:center; gap:8px; padding:10px 12px 4px; flex-wrap:wrap; } '
+        '.badge { padding:3px 9px; border-radius:999px; font-weight:800; font-size:12px; color:#000; } '
+        '.src { text-transform:uppercase; font-size:11px; font-weight:700; letter-spacing:0.5px; color:#9ec4ff; } '
+        '.boxes { font-size:12px; color:var(--text-muted); margin-left:auto; } '
+        '.when { padding:2px 12px 12px; font-size:12px; color:var(--text-muted); } '
+        '.empty { color:var(--text-muted); }'
+    )
+
+    header = (
+        '<h1>Detection Logs</h1>'
+        '<div class="sub"><a href="/">&larr; Home</a> &middot; ' + str(len(rows)) + ' shown, newest first '
+        '&middot; each alert is saved as an annotated JPEG under <code>logs/</code></div>'
+    )
+    tabs = '<div class="tabs">' + tab("All", "") + tab("Phone", "phone") + tab("Webcam", "webcam") + '</div>'
+
+    return (
+        '<!doctype html><html><head><meta charset="utf-8"/>'
+        '<title>Detection Logs \u2014 SkyGuard</title>'
+        '<meta name="viewport" content="width=device-width,initial-scale=1"/>'
+        '<style>' + style + '</style></head><body>'
+        + header + tabs + '<div class="grid">' + body + '</div>'
+        '</body></html>'
+    )
+
+
+@app.get("/logs", response_class=HTMLResponse)
+async def logs_page(limit: int = 60, source: str = ""):
+    limit = max(1, min(limit, 300))
+    rows = await get_recent_alerts(limit)
+    if source in ("phone", "webcam"):
+        rows = [r for r in rows if r.get("source") == source]
+    return HTMLResponse(_logs_html(rows, source, limit))

@@ -11,3 +11,6 @@ __pycache__/
 
 # editor scratch files
 tempCodeRunnerFile.py
+
+# detection snapshots saved by evidence.py (runtime output, not source)
+logs/
