@@ -761,9 +761,10 @@
             }
             if (p.boxes !== undefined) {
               drawBoxes(p.boxes, p.frame_w || 640, p.frame_h || 360);
-              const high =
-                Array.isArray(p.boxes) && p.boxes.some((b) => b[5] >= 0.7);
-              if (high) showAlert(true);
+              // No client-side alerting. This used to fire showAlert() on any
+              // single frame over 0.7 - no debounce, no cooldown, no snapshot,
+              // no log row - a third alert path that disagreed with both the
+              // server's and its own recorded history. The server decides.
             }
           } catch (e) {
             console.warn(e);
@@ -779,7 +780,7 @@
         if (ws && ws.readyState === WebSocket.OPEN) {
           const cfg = {
             type: "config",
-            alert_conf: 0.6,
+            alert_conf: 0.65,   // must match ALERT_CONF in server.py
             infer_fps: parseFloat(inferFps.value) || 6,
           };
           try {

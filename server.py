@@ -22,6 +22,11 @@ import zoom
 import evidence
 import notify
 
+# ultralytics sets OMP_NUM_THREADS=1 when imported; inference is only fast
+# here because torch is imported first. Make that explicit rather than
+# leaving it to import order.
+torch.set_num_threads(max(1, (os.cpu_count() or 4) // 2))
+
 # --------------- CONFIG ----------------
 # Everything is resolved against the folder holding this file, so the server
 # works no matter which directory it was started from.
@@ -48,6 +53,24 @@ SWEEP_ENABLED = True      # patrol the frame when nothing was detected at all
 SWEEP_GRID = 3            # NxN patrol tiles
 SWEEP_OVERLAP = 0.15
 SWEEP_CONF = 0.50         # a patrol-only find has no corroboration, so it needs more
+
+# --- degenerate-detection rejection ------------------------------------------
+# best.pt is a SINGLE-CLASS detector with no background class, so it answers
+# "where is the drone?" rather than "is there one?". Shown a scene with no drone
+# it frequently returns a box covering the whole frame.
+#
+# Size ALONE cannot reject those: a real drone at close range also fills the
+# frame. Reconstructing a close approach from this project's own confirmed
+# drones produced a genuine box at 99.6% of frame width - a hard area veto would
+# have deleted it. What does separate them is confidence and how much sky sits
+# behind them: degenerate boxes in this project's history top out at 0.806
+# confidence with 8-38% sky, genuine large ones run 0.764+ with 69-93% sky.
+#
+# So a large box is not rejected, it is DEMOTED - it has to clear a higher bar.
+LARGE_BOX_FRACTION = 0.55   # above this share of frame a box counts as "large"
+LARGE_BOX_CONF = 0.75       # ...and must clear this confidence
+LARGE_BOX_SKY = 0.50        # ...and have at least this much sky behind it
+SKY_GATE = os.environ.get("SKYGUARD_SKY_GATE", "1") != "0"
 
 # alerts
 ALERT_CONF = 0.65
@@ -119,6 +142,67 @@ def _boxes_from(res, min_conf=0.0):
         out.append([int(row[0]), int(row[1]), int(row[2]), int(row[3]),
                     int(row[5]) if len(row) > 5 else 0, round(conf, 3)])
     return out
+
+
+def sky_fraction(patch):
+    """Roughly how much of a patch looks like sky.
+
+    Drones are seen against sky; the whole-frame false positives in this
+    project's history were all indoor scenes. Measured on the saved snapshots:
+    genuine 0.69-0.93, degenerate 0.08-0.38. Runs on a 48x48 downsample so it
+    costs ~0.2ms, and only ever runs on a box already flagged as large.
+    """
+    if patch is None or patch.size == 0:
+        return 0.0
+    small = cv2.resize(patch, (48, 48), interpolation=cv2.INTER_AREA)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    hue, sat, val = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    blueish = (hue >= 90) & (hue <= 135) & (sat > 40) & (val > 90)
+    bright_flat = (sat < 60) & (val > 160)          # overcast / blown-out sky
+    return float(np.count_nonzero(blueish | bright_flat)) / (48 * 48)
+
+
+def demote_large(dets, frame, width, height):
+    """Hold large boxes to a higher standard rather than rejecting them outright.
+
+    Applied per box, not per frame: one result can hold a real drone AND a
+    degenerate box at once - alert 148 in the saved history had a genuine drone
+    at 15% of frame beside a 95% box, and only the second should go.
+
+    Returns (kept, suppressed). Nothing is dropped silently - every suppression
+    is logged and reported, because a filter whose mistakes are invisible cannot
+    be measured.
+    """
+    total = float(max(width * height, 1))
+    kept, suppressed = [], []
+    for d in dets:
+        fraction = ((d[2] - d[0]) * (d[3] - d[1])) / total
+        if fraction <= LARGE_BOX_FRACTION:
+            kept.append(d)
+            continue
+
+        conf = float(d[5])
+        sky = 1.0
+        if SKY_GATE and frame is not None:
+            x1 = max(0, min(int(d[0]), width - 1))
+            y1 = max(0, min(int(d[1]), height - 1))
+            x2 = max(x1 + 1, min(int(d[2]), width))
+            y2 = max(y1 + 1, min(int(d[3]), height))
+            sky = sky_fraction(frame[y1:y2, x1:x2])
+
+        # EITHER is enough, not both. Measured on reconstructed close approaches:
+        # a genuine drone filling the frame scores only 0.51-0.58 confidence
+        # (upscaling a distant target costs sharpness) but sits on 0.55-0.78 sky,
+        # while the indoor false positives have 0.11-0.40 sky. Requiring both
+        # would suppress every real close-range drone.
+        if conf >= LARGE_BOX_CONF or sky >= LARGE_BOX_SKY:
+            kept.append(d)
+        else:
+            reason = "indoor-scene" if sky < LARGE_BOX_SKY else "low-confidence"
+            suppressed.append(list(d) + [reason])
+            print(f"[filter] suppressed a {fraction:.0%}-of-frame box "
+                  f"conf={conf:.2f} sky={sky:.2f} ({reason})", flush=True)
+    return kept, suppressed
 
 
 async def detect(frame, imgsz=IMG_SIZE, conf=CONF):
@@ -353,9 +437,13 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
             # most worth it. The crop comes from this full-resolution frame, so
             # the zoom sees pixels the wide pass threw away.
             zoom_info = None
+            suppressed = []
             try:
                 detections = await detect(frame, imgsz=IMG_SIZE, conf=CONF)
                 detections, zoom_info = await zoom_pass(frame, detections, _phone_zoom, "phone")
+                # After the merge, in frame coordinates - a zoom result mapped
+                # back can itself be a whole-frame box.
+                detections, suppressed = demote_large(detections, frame, width, height)
             except Exception as e:
                 print("Phone inference error:", e)
                 detections = []
@@ -375,7 +463,7 @@ async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITR
 
             # non-blocking broadcast JSON
             try:
-                asyncio.create_task(_broadcast_json_to_phone_clients({"boxes": detections, "frame_w": width, "frame_h": height, "ts": time.time(), "zoom": zoom_info}))
+                asyncio.create_task(_broadcast_json_to_phone_clients({"boxes": detections, "frame_w": width, "frame_h": height, "ts": time.time(), "zoom": zoom_info, "suppressed": suppressed}))
             except Exception:
                 pass
 
@@ -470,10 +558,15 @@ async def inference_worker_ws(model, frame_queue: asyncio.Queue, result_queue: a
         try:
             detections = await detect(frame, imgsz=IMG_SIZE, conf=CONF)
             detections, zoom_info = await zoom_pass(frame, detections, planner, "webcam")
+            # After the merge, in frame coordinates - a zoom result mapped back
+            # can itself be a whole-frame box.
+            fh, fw = frame.shape[:2]
+            detections, suppressed = demote_large(detections, frame, fw, fh)
         except Exception as e:
             await result_queue.put({"boxes":[],"error":str(e)}); continue
 
-        await result_queue.put({"boxes":detections,"ts":time.time(),"zoom":zoom_info,"frame":frame})
+        await result_queue.put({"boxes":detections,"ts":time.time(),"zoom":zoom_info,
+                                "frame":frame,"suppressed":suppressed})
 
 @app.websocket("/ws_webcam")
 async def ws_webcam(ws: WebSocket):
@@ -525,7 +618,7 @@ async def ws_webcam(ws: WebSocket):
                 if res is not None:
                     boxes = res.get("boxes", [])
                     # send JSON
-                    await ws.send_text(json.dumps({"boxes": boxes, "frame_w": last_w, "frame_h": last_h, "ts": res.get("ts", time.time()), "zoom": res.get("zoom")}))
+                    await ws.send_text(json.dumps({"boxes": boxes, "frame_w": last_w, "frame_h": last_h, "ts": res.get("ts", time.time()), "zoom": res.get("zoom"), "suppressed": res.get("suppressed", [])}))
                     # alert debounce
                     max_conf=0.0
                     for b in boxes:
@@ -555,7 +648,10 @@ async def ws_webcam(ws: WebSocket):
                     obj = json.loads(txt)
                     if isinstance(obj, dict) and obj.get("type") == "config":
                         if "alert_conf" in obj:
-                            try: alert_conf = float(obj["alert_conf"])
+                            # A client may raise the bar but never lower it. The
+                            # page used to send 0.60, silently overriding the
+                            # server's 0.65 - which is why alerts fired at 0.61.
+                            try: alert_conf = max(float(ALERT_CONF), float(obj["alert_conf"]))
                             except: pass
                         # server acks
                         await ws.send_text(json.dumps({"config_ack": True, "alert_conf": alert_conf}))

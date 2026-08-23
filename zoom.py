@@ -123,7 +123,9 @@ def merge(base: Sequence[Det], zoomed: Sequence[Det], iou_thr: float = 0.4) -> L
             score = iou(candidate, existing)
             if score > best_iou:
                 best, best_iou = index, score
-        if best >= 0 and best_iou >= iou_thr:
+        # ...but only if it is at least as confident. Without this a 0.36
+        # zoom result silently replaces a 0.90 base detection.
+        if best >= 0 and best_iou >= iou_thr and candidate[5] >= out[best][5]:
             out[best] = list(candidate)
         else:
             out.append(list(candidate))
@@ -168,7 +170,14 @@ class ZoomPlanner:
         if frame_w <= 0 or frame_h <= 0:
             return None
 
-        weak = [d for d in dets if self.conf_low <= d[5] < self.conf_high]
+        # A box already covering a quarter of the frame gets no second look:
+        # plan_crop would return the whole frame, making the 'zoom' a plain
+        # re-inference that merge then uses to overwrite the original - a
+        # confidence pump that walked false positives from 0.61 to 0.81.
+        frame_area = float(max(frame_w * frame_h, 1))
+        weak = [d for d in dets
+                if self.conf_low <= d[5] < self.conf_high
+                and ((d[2] - d[0]) * (d[3] - d[1])) / frame_area < 0.25]
         if weak:
             # The most uncertain one: nearest the middle of the band is where a
             # better look is most likely to change the answer either way.
