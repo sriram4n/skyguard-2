@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>SkyGuard console</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/css/skyguard.css">
+</head>
+<body>
+
+<div class="app">
+  <header class="topbar">
+    <a class="brand" href="/">
+      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 2.6 20.2 6v6.1c0 4.6-3.3 8.2-8.2 9.3-4.9-1.1-8.2-4.7-8.2-9.3V6L12 2.6Z"
+              stroke="#3fb9ff" stroke-width="1.5" stroke-linejoin="round"/>
+        <circle cx="12" cy="11.6" r="1.7" fill="#35e2a5"/>
+        <path d="M8.1 11.6a3.9 3.9 0 0 1 7.8 0" stroke="#35e2a5" stroke-width="1.2" stroke-linecap="round"/>
+      </svg>
+      SkyGuard
+      <span class="tag" id="modeTag">phone</span>
+    </a>
+
+    <nav class="modes" aria-label="Source">
+      <a href="/phone" id="tabPhone">Phone</a>
+      <a href="/webcam" id="tabWebcam">Webcam</a>
+    </nav>
+
+    <div class="row wrap" id="topStatus">
+      <span class="chip" id="chipModel"><span class="dot off"></span>model</span>
+      <span class="chip hide-sm" id="chipDevice">—</span>
+    </div>
+
+    <div class="spacer"></div>
+
+    <button class="btn primary" id="startBtn">Start</button>
+    <button class="btn danger" id="stopBtn" disabled>Stop</button>
+    <button class="btn icon ghost" id="helpBtn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+  </header>
+
+  <div class="workspace">
+    <!-- ------------------------------------------------------------ stage -->
+    <div class="stage-wrap">
+      <div class="stage" id="stage">
+        <!-- The media element is built by console.js, and only the one this
+             mode needs is ever created. Having both here and hiding one is how
+             the webcam picture ended up behind an empty phone <img>. -->
+        <canvas id="overlay"></canvas>
+
+        <div class="stage-idle" id="idle">
+          <svg class="radar" viewBox="0 0 100 100" fill="none" aria-hidden="true">
+            <circle cx="50" cy="50" r="46" stroke="#1b2534" stroke-width="1.5"/>
+            <circle cx="50" cy="50" r="31" stroke="#1b2534" stroke-width="1.5"/>
+            <circle cx="50" cy="50" r="16" stroke="#1b2534" stroke-width="1.5"/>
+            <path d="M50 50 L50 4" stroke="#3fb9ff" stroke-width="2" stroke-linecap="round">
+              <animateTransform attributeName="transform" type="rotate" from="0 50 50" to="360 50 50"
+                                dur="3.4s" repeatCount="indefinite"/>
+            </path>
+            <circle cx="50" cy="50" r="2.5" fill="#35e2a5"/>
+          </svg>
+          <h2 id="idleTitle">Ready when you are</h2>
+          <p id="idleText">Press Start to begin watching the feed.</p>
+          <div id="idleExtra"></div>
+        </div>
+
+        <div class="hud">
+          <div class="hud-row">
+            <span class="chip live" id="hudLive" hidden><span class="dot on pulse"></span>LIVE</span>
+            <span class="chip" id="hudFps" hidden>—</span>
+            <span class="chip" id="hudLatency" hidden>—</span>
+            <span class="chip" id="hudSize" hidden>—</span>
+            <span class="chip" id="hudTargets" hidden>—</span>
+          </div>
+          <div class="hud-row bottom">
+            <span class="chip" id="hudSource" hidden>—</span>
+            <span class="spacer"></span>
+            <button class="btn icon small ghost" id="labelsBtn" title="Toggle labels (L)">Labels</button>
+            <button class="btn icon small ghost" id="trailsBtn" title="Toggle trails (T)">Trails</button>
+            <button class="btn icon small ghost" id="fsBtn" title="Fullscreen (F)">⛶</button>
+          </div>
+        </div>
+
+        <div class="inset" id="inset" aria-hidden="true">
+          <canvas width="336" height="252"></canvas>
+          <div class="inset-bar">
+            <span id="insetLabel">second look</span>
+            <span class="gain" id="insetGain"></span>
+          </div>
+        </div>
+
+        <div class="alert-banner" id="banner">
+          <span>DRONE DETECTED</span>
+          <span class="who" id="bannerWho"></span>
+        </div>
+      </div>
+
+      <div class="filmstrip" id="filmstrip">
+        <span class="empty">Alert snapshots appear here.</span>
+      </div>
+    </div>
+
+    <!-- ------------------------------------------------------------- side -->
+    <aside class="side">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-pane="targets" role="tab">Targets <span class="count" id="countTargets">0</span></button>
+        <button class="tab" data-pane="log" role="tab">Log <span class="count" id="countLog">0</span></button>
+        <button class="tab" data-pane="source" role="tab" id="sourceTab">Source</button>
+        <button class="tab" data-pane="settings" role="tab">Tuning</button>
+      </div>
+
+      <div class="panes">
+        <!-- targets -->
+        <section class="pane" data-pane="targets" role="tabpanel">
+          <div class="pane-body">
+            <div class="tiles section">
+              <div class="tile"><div class="v" id="mDetect">—</div><div class="k">detections/s</div></div>
+              <div class="tile"><div class="v" id="mLatency">—</div><div class="k">per frame</div></div>
+              <div class="tile"><div class="v" id="mAlerts">0</div><div class="k">alerts</div></div>
+            </div>
+
+            <div class="section">
+              <h3>Live targets</h3>
+              <div id="targets"><div class="card muted tiny">Nothing in view.</div></div>
+            </div>
+
+            <div class="section">
+              <h3>Second look</h3>
+              <div class="card" id="zoomCard">
+                <div class="row" style="margin-bottom:8px">
+                  <span class="chip" id="zoomState"><span class="dot off"></span>idle</span>
+                  <span class="spacer"></span>
+                  <span class="mono tiny dim" id="zoomGain"></span>
+                </div>
+                <dl class="kv">
+                  <dt>Passes</dt><dd id="zPasses">0</dd>
+                  <dt>Found something</dt><dd id="zHits">0</dd>
+                  <dt>Missed by full frame</dt><dd id="zNew">0</dd>
+                  <dt>Patrol tile</dt><dd id="zSweep">—</dd>
+                </dl>
+              </div>
+            </div>
+
+            <div class="section">
+              <h3>Pipeline</h3>
+              <div class="card">
+                <dl class="kv">
+                  <dt>Input size</dt><dd id="pSize">—</dd>
+                  <dt>Frames examined</dt><dd id="pFrames">—</dd>
+                  <dt title="Frames that arrived while the detector was busy">Passed over</dt><dd id="pDropped">—</dd>
+                  <dt>Capture rate</dt><dd id="pCapture">—</dd>
+                  <dt>Running for</dt><dd id="pUptime">—</dd>
+                </dl>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- log -->
+        <section class="pane" data-pane="log" role="tabpanel" hidden>
+          <div class="pane-bar">
+            <div class="filters" id="logFilters">
+              <button data-level="debug">Debug</button>
+              <button data-level="info" class="on">Info</button>
+              <button data-level="warning">Warn</button>
+              <button data-level="error">Error</button>
+            </div>
+            <input class="search" id="logSearch" placeholder="Filter…" aria-label="Filter log">
+            <button class="btn small ghost" id="logPause" title="Pause (P)">Pause</button>
+            <button class="btn small ghost" id="logClear">Clear</button>
+            <button class="btn small ghost" id="logSave" title="Download as JSON">Save</button>
+          </div>
+          <div class="pane-body" id="log"></div>
+        </section>
+
+        <!-- source -->
+        <section class="pane" data-pane="source" role="tabpanel" hidden>
+          <div class="pane-body" id="sourcePane"></div>
+        </section>
+
+        <!-- settings -->
+        <section class="pane" data-pane="settings" role="tabpanel" hidden>
+          <div class="pane-body">
+            <div class="presets">
+              <button class="btn small" data-preset="saver">Battery</button>
+              <button class="btn small" data-preset="balanced">Balanced</button>
+              <button class="btn small" data-preset="detail">Max detail</button>
+            </div>
+            <div id="settings"></div>
+            <p class="tiny dim" style="margin-top:16px">
+              Changes apply immediately and are remembered in <code>settings.json</code>.
+            </p>
+            <button class="btn small ghost" id="resetSettings">Reset to defaults</button>
+          </div>
+        </section>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<div class="modal" id="modal" hidden><div class="sheet" id="modalSheet"></div></div>
+<div id="toasts"></div>
+
+<script type="module" src="/static/js/console.js"></script>
+</body>
+</html>

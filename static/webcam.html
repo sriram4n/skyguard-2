@@ -147,46 +147,48 @@
         height: 100%;
         object-fit: cover;
       }
+      /* The box layer has the camera's own pixel size and the same fit as
+         the video, so boxes stay on the drone even where "cover" crops it. */
       canvas {
         position: absolute;
         left: 0;
         top: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
         pointer-events: none;
       }
 
-      /* ALERT */
-      /* ALERT banner - centered, glass style */
-      #alertBox {
-        position: fixed;
-        top: 50%;
-        left: 50%;
-        transform: translate(-50%, -50%);
-        background: rgba(198, 40, 40, 0.8); /* red tint but glassy */
-        color: #fff;
-        padding: 24px 48px;
-        font-size: 26px;
-        font-weight: 800;
-        border-radius: 16px;
-        display: none;
-        box-shadow: 0 0 40px rgba(0, 0, 0, 0.6);
-        z-index: 9999;
-        animation: flash 0.3s alternate infinite;
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
-        text-align: center;
-        letter-spacing: 1px;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-      }
-      @keyframes flash {
-        from {
-          opacity: 0.6;
-          transform: translate(-50%, -50%) scale(1);
-        }
-        to {
-          opacity: 1;
-          transform: translate(-50%, -50%) scale(1.05);
-        }
-      }
+/* ALERT - shown above the video, never on top of it: a banner in the page
+   header while the video's own frame glows red. */
+#alertBox {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(198, 40, 40, 0.95);
+  color: #fff;
+  padding: 8px 22px;
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  display: none;
+  z-index: 9999;
+  animation: alertPulse 0.6s ease-in-out infinite alternate;
+}
+@keyframes alertPulse {
+  from { box-shadow: 0 0 8px rgba(255, 59, 59, 0.35); }
+  to   { box-shadow: 0 0 26px rgba(255, 59, 59, 0.9); }
+}
+#viewer { transition: border-color .2s, box-shadow .2s; }
+#viewer.alerting {
+  border-color: #ff3b3b;
+  box-shadow: 0 0 0 2px #ff3b3b, 0 0 36px rgba(255, 59, 59, 0.55);
+}
+
 
       /* ---------- DRAWER ---------- */
       #drawer {
@@ -376,6 +378,20 @@
     >
       ☰ Logs
     </button>
+    <a
+      href="/logs"
+      target="_blank"
+      class="hamburger glass-btn"
+      style="left:auto;right:12px"
+      title="Saved detection snapshots, across sessions"
+    >📷 History</a>
+    <a
+      href="/settings"
+      target="_blank"
+      class="hamburger glass-btn"
+      style="left:auto;right:112px"
+      title="Email alert settings"
+    >📧 Alerts</a>
 
     <!-- top title + controls -->
     <div class="topbar" role="banner">
@@ -402,17 +418,9 @@
               min="1"
               max="24"
               style="width: 60px"
+              title="Set automatically for the loaded model; you can still change it"
           /></label>
-          <label
-            >Infer FPS:
-            <input
-              id="inferFps"
-              type="number"
-              value="6"
-              min="1"
-              max="12"
-              style="width: 60px"
-          /></label>
+          <span class="small" id="profileInfo" title="Chosen automatically for this model and computer">Auto: …</span>
           <button id="wsBtn" class="glass-btn" type="button">Connect WS</button>
           <span class="small" id="status">Idle</span>
         </div>
@@ -447,6 +455,7 @@
       <div id="drawerFooter">Logs appear here. Close the menu to hide.</div>
     </aside>
 
+    <script src="/static/boxes.js"></script>
     <script>
       /* DRAWER UI */
       const hamburger = document.getElementById("hamburger");
@@ -475,7 +484,7 @@
         stopBtn = document.getElementById("stopBtn"),
         wsBtn = document.getElementById("wsBtn");
       const sendFps = document.getElementById("sendFps"),
-        inferFps = document.getElementById("inferFps");
+        profileInfo = document.getElementById("profileInfo");
       const status = document.getElementById("status"),
         logEl = document.getElementById("log");
       const videoEl = document.getElementById("cam"),
@@ -487,6 +496,42 @@
         sendInterval = null,
         captureCanvas = null,
         captureCtx = null;
+
+      // How the server wants to be fed for the loaded model: frame rate and
+      // camera resolution. Picked by the server's benchmark (tuning.py), and
+      // pushed again over the socket whenever the model is switched.
+      let profile = { send_fps: 3, capture_w: 1280, capture_h: 720 };
+
+      function applyProfile(p, announce) {
+        const resChanged =
+          p.capture_w !== profile.capture_w || p.capture_h !== profile.capture_h;
+        profile = p;
+        sendFps.value = p.send_fps;
+        const where = p.device === "cuda" ? "GPU" : "CPU";
+        profileInfo.innerText =
+          `Auto: ${p.label} · ${p.imgsz}px · ${p.infer_fps} fps · ${where}`;
+        profileInfo.title = p.gpu_note ||
+          `Zoom pass ${p.zoom_imgsz}px, camera ${p.capture_w}x${p.capture_h}. ` +
+          "Chosen automatically for this model and computer.";
+        if (announce) {
+          L(`Model ${p.label}: ${p.imgsz}px, ${p.infer_fps} fps, ` +
+            `camera ${p.capture_w}x${p.capture_h} (${where})`);
+          if (p.gpu_note) L(p.gpu_note);
+        }
+        // a larger model swap can change the camera resolution we want
+        if (resChanged && stream) {
+          const track = stream.getVideoTracks()[0];
+          if (track) track.applyConstraints({
+            width: { ideal: p.capture_w }, height: { ideal: p.capture_h },
+          }).catch((e) => L("Camera kept its resolution: " + e));
+        }
+        if (sendInterval) startSending();
+      }
+
+      fetch("/api/model")
+        .then((r) => r.json())
+        .then((d) => d.profile && applyProfile(d.profile, false))
+        .catch(() => {});
 
       function L(m) {
         // create entry container
@@ -637,18 +682,28 @@
         logEl.prepend(entry);
       }
 
+      // Boxes glide between results and fade in and out (boxes.js).
+      const boxLayer = new BoxLayer(overlay);
       function setupOverlay() {
-        overlay.width = videoEl.clientWidth;
-        overlay.height = videoEl.clientHeight;
-        clearOverlay();
+        boxLayer.resize(videoEl.videoWidth || 1280, videoEl.videoHeight || 720);
       }
       function clearOverlay() {
-        overlay.getContext("2d").clearRect(0, 0, overlay.width, overlay.height);
+        boxLayer.clear();
       }
 
-      function showAlert(openDrawerOnAlert = false) {
+      // Banner in the header and a red frame around the video - nothing on
+      // top of the picture. The log drawer no longer slides open on an alert
+      // either (it covered the left of the video); the alert is still logged.
+      let alertTimer = 0;
+      function showAlert() {
+        alertBox.style.display = "block";
+        document.getElementById("viewer").classList.add("alerting");
+        clearTimeout(alertTimer);   // a second alert extends the first, no flicker
+        alertTimer = setTimeout(() => {
+          alertBox.style.display = "none";
+          document.getElementById("viewer").classList.remove("alerting");
+        }, 2500);
         try {
-          alertBox.style.display = "block";
           const actx = new (window.AudioContext || window.webkitAudioContext)();
           const o = actx.createOscillator();
           const g = actx.createGain();
@@ -662,17 +717,7 @@
             o.stop();
             actx.close().catch(() => {});
           }, 300);
-          setTimeout(() => {
-            alertBox.style.display = "none";
-          }, 2000);
-          if (openDrawerOnAlert) openDrawer();
-        } catch (e) {
-          alertBox.style.display = "block";
-          setTimeout(() => {
-            alertBox.style.display = "none";
-          }, 2000);
-          if (openDrawerOnAlert) openDrawer();
-        }
+        } catch (e) {}
       }
 
       /* camera start/stop */
@@ -680,7 +725,11 @@
         startBtn.disabled = true;
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { width: 1280, height: 720, frameRate: 24 },
+            video: {
+              width: { ideal: profile.capture_w },
+              height: { ideal: profile.capture_h },
+              frameRate: 24,
+            },
             audio: false,
           });
           videoEl.srcObject = stream;
@@ -713,6 +762,7 @@
           clearInterval(sendInterval);
           sendInterval = null;
         }
+        clearOverlay();
         startBtn.disabled = false;
         stopBtn.disabled = true;
         status.innerText = "Stopped";
@@ -739,17 +789,23 @@
         ws.onmessage = (evt) => {
           try {
             const p = JSON.parse(evt.data);
-            if (p.alert) {
-              L("ALERT:" + JSON.stringify(p.payload));
-              drawBoxes(p.payload.boxes, p.payload.frame_w, p.payload.frame_h);
-              showAlert(true);
+            if (p.profile) {
+              applyProfile(p.profile, true);
               return;
             }
-            if (p.boxes !== undefined) {
-              drawBoxes(p.boxes, p.frame_w || 640, p.frame_h || 360);
-              const high =
-                Array.isArray(p.boxes) && p.boxes.some((b) => b[5] >= 0.7);
-              if (high) showAlert(true);
+            if (p.alert) {
+              L("ALERT:" + JSON.stringify(p.payload));
+              showAlert();
+              return;
+            }
+            // Only real results carry a timestamp. The "no result yet" replies
+            // used to clear the boxes between results, so they flickered.
+            if (p.boxes !== undefined && p.ts !== undefined) {
+              boxLayer.update(p.boxes, p.frame_w || 640, p.frame_h || 360);
+              // No client-side alerting. This used to fire showAlert() on any
+              // single frame over 0.7 - no debounce, no cooldown, no snapshot,
+              // no log row - a third alert path that disagreed with both the
+              // server's and its own recorded history. The server decides.
             }
           } catch (e) {
             console.warn(e);
@@ -765,8 +821,7 @@
         if (ws && ws.readyState === WebSocket.OPEN) {
           const cfg = {
             type: "config",
-            alert_conf: 0.6,
-            infer_fps: parseFloat(inferFps.value) || 6,
+            alert_conf: 0.65,   // must match ALERT_CONF in server.py
           };
           try {
             ws.send(JSON.stringify(cfg));
@@ -777,9 +832,6 @@
         }
       }
 
-      inferFps.onchange = () => {
-        sendConfig();
-      };
       sendFps.onchange = () => {
         if (sendInterval) {
           clearInterval(sendInterval);
@@ -802,6 +854,11 @@
         if (sendInterval) clearInterval(sendInterval);
         sendInterval = setInterval(() => {
           try {
+            // follow the camera if it changed resolution after a model switch
+            if (videoEl.videoWidth && captureCanvas.width !== videoEl.videoWidth) {
+              captureCanvas.width = videoEl.videoWidth;
+              captureCanvas.height = videoEl.videoHeight;
+            }
             captureCtx.drawImage(
               videoEl,
               0,
@@ -840,25 +897,9 @@
         }
       });
 
-      function drawBoxes(boxes, srcW, srcH) {
-        clearOverlay();
-        if (!boxes || boxes.length === 0) return;
-        const ctx = overlay.getContext("2d");
-        const sx = overlay.width / srcW,
-          sy = overlay.height / srcH;
-        ctx.strokeStyle = "lime";
-        ctx.lineWidth = 2;
-        ctx.font = "12px Arial";
-        ctx.fillStyle = "lime";
-        boxes.forEach((b) => {
-          const [x1, y1, x2, y2, cls, conf] = b;
-          ctx.strokeRect(x1 * sx, y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy);
-          ctx.fillText(`${cls}:${conf.toFixed(2)}`, x1 * sx + 4, y1 * sy + 14);
-        });
-      }
-
       window.addEventListener("resize", setupOverlay);
       videoEl.addEventListener("playing", setupOverlay);
+      videoEl.addEventListener("resize", setupOverlay);   // camera changed resolution
 
       /* auto-start sending when both WS and camera are ready */
       (function watchReady() {

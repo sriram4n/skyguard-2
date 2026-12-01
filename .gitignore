@@ -11,3 +11,18 @@ __pycache__/
 
 # editor scratch files
 tempCodeRunnerFile.py
+
+# detection snapshots saved by evidence.py (runtime output, not source)
+logs/
+
+# email settings - contains an SMTP app password, never commit
+notify.json
+
+# which detection model is selected (written by the settings menu)
+model.json
+
+# phone stream tools (scrcpy server, adb) downloaded by the launcher
+tools/
+
+# detection-log storage limit chosen in the settings menu
+storage.json

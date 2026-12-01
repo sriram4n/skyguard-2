@@ -7,15 +7,20 @@
 # and running the same 224px model over it puts those pixels back: the same model
 # input now covers 3-6x fewer real pixels.
 #
-# Two regions earn that second inference:
-#   weak    a detection the wide pass was unsure about - a closer look decides it
-#   patrol  nothing was detected at all, so walk a grid one tile at a time. This
-#           is the only thing that can find a target the wide pass cannot see.
+# Three kinds of region earn that second inference:
+#   follow  a tracked drone (see track.py) that the wide pass saw only weakly or
+#           not at all this cycle - without the zoom it would be lost again.
+#           Several are taken in turn, least recently looked at first.
+#   weak    a new detection the wide pass was unsure about - a closer look
+#           decides it
+#   patrol  walk a grid one tile at a time. The only thing that can find a
+#           target the wide pass cannot see, so it also runs every few cycles
+#           while following, and when everything on screen is confident.
 #
 # Everything here is plain Python on [x1, y1, x2, y2, cls, conf] lists, the same
 # detection format server.py already uses.
 
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 Rect = Tuple[int, int, int, int]
 Det = List
@@ -32,6 +37,23 @@ def iou(a: Sequence[float], b: Sequence[float]) -> float:
     area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
     union = area_a + area_b - inter
     return inter / union if union > 0 else 0.0
+
+
+def same_object(a: Sequence[float], b: Sequence[float], iou_thr: float = 0.4) -> bool:
+    """Whether two boxes are one object.
+
+    IoU alone misses the common small-drone case: a tight box from the zoom
+    pass inside a looser one from the wide pass, or a box on part of the drone
+    inside one around all of it. Their IoU can sit well under 0.4, yet most of
+    the smaller box lies inside the larger - so that counts too.
+    """
+    if iou(a, b) >= iou_thr:
+        return True
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    smaller = min((a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1]))
+    return smaller > 0 and inter / smaller >= 0.6
 
 
 def _fit(x1: float, y1: float, x2: float, y2: float, frame_w: int, frame_h: int) -> Rect:
@@ -118,13 +140,18 @@ def merge(base: Sequence[Det], zoomed: Sequence[Det], iou_thr: float = 0.4) -> L
     """
     out: List[Det] = [list(d) for d in base]
     for candidate in zoomed:
-        best, best_iou = -1, 0.0
+        best, best_iou = -1, -1.0
         for index, existing in enumerate(out):
-            score = iou(candidate, existing)
-            if score > best_iou:
-                best, best_iou = index, score
-        if best >= 0 and best_iou >= iou_thr:
-            out[best] = list(candidate)
+            if same_object(candidate, existing, iou_thr):
+                score = iou(candidate, existing)
+                if score > best_iou:
+                    best, best_iou = index, score
+        # ...but only if it is at least as confident. Without this a 0.36
+        # zoom result silently replaces a 0.90 base detection.
+        if best >= 0:
+            if candidate[5] >= out[best][5]:
+                out[best] = list(candidate)
+            # a less confident look at the same thing is not a second drone
         else:
             out.append(list(candidate))
     return out
@@ -145,6 +172,11 @@ def detail_gain(crop_w: int, frame_w: int, imgsz: int, zoom_imgsz: int) -> float
 class ZoomPlanner:
     """Chooses the one region to re-inspect this cycle, and remembers the patrol."""
 
+    # While following tracked drones, every this-many-th cycle patrols instead,
+    # so a second drone elsewhere can still be found. The tracker holds a
+    # followed drone over the one-cycle gap.
+    PATROL_EVERY = 4
+
     def __init__(self, target_w: int = 224, pad: float = 2.2,
                  conf_low: float = 0.15, conf_high: float = 0.70,
                  grid: int = 3, overlap: float = 0.15, patrol: bool = True) -> None:
@@ -156,29 +188,72 @@ class ZoomPlanner:
         self.overlap = overlap
         self.patrol = patrol
         self._cursor = 0
+        self._cycle = 0
+        self._looked: Dict[int, int] = {}      # track id -> cycle it was last zoomed
         self._tiles: List[Rect] = []
         self._tile_key: Tuple[int, int, int, float] = (0, 0, 0, 0.0)
 
     def reset(self) -> None:
         self._cursor = 0
+        self._cycle = 0
+        self._looked = {}
 
-    def next_roi(self, dets: Sequence[Det], frame_w: int, frame_h: int
-                 ) -> Optional[Tuple[Rect, str]]:
-        """``(rect, reason)`` for this cycle, or None when nothing is worth it."""
+    def next_roi(self, dets: Sequence[Det], frame_w: int, frame_h: int,
+                 tracks: Sequence = ()) -> Optional[Tuple[Rect, str]]:
+        """``(rect, reason)`` for this cycle, or None when nothing is worth it.
+
+        ``tracks`` are track.Track objects (anything with ``.id`` and ``.box``).
+        """
         if frame_w <= 0 or frame_h <= 0:
             return None
+        self._cycle += 1
 
-        weak = [d for d in dets if self.conf_low <= d[5] < self.conf_high]
-        if weak:
+        # A box already covering a quarter of the frame gets no second look:
+        # plan_crop would return the whole frame, making the 'zoom' a plain
+        # re-inference that merge then uses to overwrite the original - a
+        # confidence pump that walked false positives from 0.61 to 0.81.
+        frame_area = float(max(frame_w * frame_h, 1))
+
+        def small(b) -> bool:
+            return ((b[2] - b[0]) * (b[3] - b[1])) / frame_area < 0.25
+
+        # Tracked drones the wide pass missed or only half-saw this cycle.
+        follow = []
+        for t in tracks:
+            if not small(t.box):
+                continue
+            seen = max((d[5] for d in dets if iou(t.box, d) >= 0.2), default=0.0)
+            if seen < self.conf_high:
+                follow.append(t)
+        live = {t.id for t in tracks}
+        self._looked = {k: v for k, v in self._looked.items() if k in live}
+
+        patrol_turn = self.patrol and self._cycle % self.PATROL_EVERY == 0
+        if follow and not patrol_turn:
+            # least recently looked at first, then the least certain
+            target = min(follow, key=lambda t: (self._looked.get(t.id, -1),
+                                                max((d[5] for d in dets if iou(t.box, d) >= 0.2), default=0.0)))
+            rect = plan_crop(target.box, frame_w, frame_h, self.target_w, self.pad)
+            # one look can serve every tracked drone inside it
+            for t in follow:
+                cx, cy = (t.box[0] + t.box[2]) / 2, (t.box[1] + t.box[3]) / 2
+                if rect[0] <= cx <= rect[2] and rect[1] <= cy <= rect[3]:
+                    self._looked[t.id] = self._cycle
+            return rect, "follow"
+
+        tracked = [t.box for t in tracks]
+        weak = [d for d in dets
+                if self.conf_low <= d[5] < self.conf_high and small(d)
+                and not any(iou(d, b) >= 0.2 for b in tracked)]
+        if weak and not patrol_turn:
             # The most uncertain one: nearest the middle of the band is where a
             # better look is most likely to change the answer either way.
             middle = (self.conf_low + self.conf_high) / 2
             target = min(weak, key=lambda d: abs(d[5] - middle))
             return plan_crop(target, frame_w, frame_h, self.target_w, self.pad), "weak"
 
-        if dets:
-            return None          # everything on screen is already confident
-
+        # Patrol - also when everything on screen is confident. That used to
+        # skip the zoom entirely, so one obvious drone hid every small one.
         if not self.patrol:
             return None
         grid = self._grid_for(frame_w, frame_h)
