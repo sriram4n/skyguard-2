@@ -23,3 +23,6 @@ model.json
 
 # phone stream tools (scrcpy server, adb) downloaded by the launcher
 tools/
+
+# detection-log storage limit chosen in the settings menu
+storage.json

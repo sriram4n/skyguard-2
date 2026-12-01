@@ -147,46 +147,48 @@
         height: 100%;
         object-fit: cover;
       }
+      /* The box layer has the camera's own pixel size and the same fit as
+         the video, so boxes stay on the drone even where "cover" crops it. */
       canvas {
         position: absolute;
         left: 0;
         top: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
         pointer-events: none;
       }
 
-      /* ALERT */
-      /* ALERT banner - centered, glass style */
-      #alertBox {
-        position: fixed;
-        top: 50%;
-        left: 50%;
-        transform: translate(-50%, -50%);
-        background: rgba(198, 40, 40, 0.8); /* red tint but glassy */
-        color: #fff;
-        padding: 24px 48px;
-        font-size: 26px;
-        font-weight: 800;
-        border-radius: 16px;
-        display: none;
-        box-shadow: 0 0 40px rgba(0, 0, 0, 0.6);
-        z-index: 9999;
-        animation: flash 0.3s alternate infinite;
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
-        text-align: center;
-        letter-spacing: 1px;
-        border: 1px solid rgba(255, 255, 255, 0.1);
-      }
-      @keyframes flash {
-        from {
-          opacity: 0.6;
-          transform: translate(-50%, -50%) scale(1);
-        }
-        to {
-          opacity: 1;
-          transform: translate(-50%, -50%) scale(1.05);
-        }
-      }
+/* ALERT - shown above the video, never on top of it: a banner in the page
+   header while the video's own frame glows red. */
+#alertBox {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(198, 40, 40, 0.95);
+  color: #fff;
+  padding: 8px 22px;
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  display: none;
+  z-index: 9999;
+  animation: alertPulse 0.6s ease-in-out infinite alternate;
+}
+@keyframes alertPulse {
+  from { box-shadow: 0 0 8px rgba(255, 59, 59, 0.35); }
+  to   { box-shadow: 0 0 26px rgba(255, 59, 59, 0.9); }
+}
+#viewer { transition: border-color .2s, box-shadow .2s; }
+#viewer.alerting {
+  border-color: #ff3b3b;
+  box-shadow: 0 0 0 2px #ff3b3b, 0 0 36px rgba(255, 59, 59, 0.55);
+}
+
 
       /* ---------- DRAWER ---------- */
       #drawer {
@@ -453,6 +455,7 @@
       <div id="drawerFooter">Logs appear here. Close the menu to hide.</div>
     </aside>
 
+    <script src="/static/boxes.js"></script>
     <script>
       /* DRAWER UI */
       const hamburger = document.getElementById("hamburger");
@@ -679,18 +682,28 @@
         logEl.prepend(entry);
       }
 
+      // Boxes glide between results and fade in and out (boxes.js).
+      const boxLayer = new BoxLayer(overlay);
       function setupOverlay() {
-        overlay.width = videoEl.clientWidth;
-        overlay.height = videoEl.clientHeight;
-        clearOverlay();
+        boxLayer.resize(videoEl.videoWidth || 1280, videoEl.videoHeight || 720);
       }
       function clearOverlay() {
-        overlay.getContext("2d").clearRect(0, 0, overlay.width, overlay.height);
+        boxLayer.clear();
       }
 
-      function showAlert(openDrawerOnAlert = false) {
+      // Banner in the header and a red frame around the video - nothing on
+      // top of the picture. The log drawer no longer slides open on an alert
+      // either (it covered the left of the video); the alert is still logged.
+      let alertTimer = 0;
+      function showAlert() {
+        alertBox.style.display = "block";
+        document.getElementById("viewer").classList.add("alerting");
+        clearTimeout(alertTimer);   // a second alert extends the first, no flicker
+        alertTimer = setTimeout(() => {
+          alertBox.style.display = "none";
+          document.getElementById("viewer").classList.remove("alerting");
+        }, 2500);
         try {
-          alertBox.style.display = "block";
           const actx = new (window.AudioContext || window.webkitAudioContext)();
           const o = actx.createOscillator();
           const g = actx.createGain();
@@ -704,17 +717,7 @@
             o.stop();
             actx.close().catch(() => {});
           }, 300);
-          setTimeout(() => {
-            alertBox.style.display = "none";
-          }, 2000);
-          if (openDrawerOnAlert) openDrawer();
-        } catch (e) {
-          alertBox.style.display = "block";
-          setTimeout(() => {
-            alertBox.style.display = "none";
-          }, 2000);
-          if (openDrawerOnAlert) openDrawer();
-        }
+        } catch (e) {}
       }
 
       /* camera start/stop */
@@ -759,6 +762,7 @@
           clearInterval(sendInterval);
           sendInterval = null;
         }
+        clearOverlay();
         startBtn.disabled = false;
         stopBtn.disabled = true;
         status.innerText = "Stopped";
@@ -791,14 +795,13 @@
             }
             if (p.alert) {
               L("ALERT:" + JSON.stringify(p.payload));
-              drawBoxes(p.payload.boxes, p.payload.frame_w, p.payload.frame_h);
-              showAlert(true);
+              showAlert();
               return;
             }
             // Only real results carry a timestamp. The "no result yet" replies
             // used to clear the boxes between results, so they flickered.
             if (p.boxes !== undefined && p.ts !== undefined) {
-              drawBoxes(p.boxes, p.frame_w || 640, p.frame_h || 360);
+              boxLayer.update(p.boxes, p.frame_w || 640, p.frame_h || 360);
               // No client-side alerting. This used to fire showAlert() on any
               // single frame over 0.7 - no debounce, no cooldown, no snapshot,
               // no log row - a third alert path that disagreed with both the
@@ -894,25 +897,9 @@
         }
       });
 
-      function drawBoxes(boxes, srcW, srcH) {
-        clearOverlay();
-        if (!boxes || boxes.length === 0) return;
-        const ctx = overlay.getContext("2d");
-        const sx = overlay.width / srcW,
-          sy = overlay.height / srcH;
-        ctx.strokeStyle = "lime";
-        ctx.lineWidth = 2;
-        ctx.font = "12px Arial";
-        ctx.fillStyle = "lime";
-        boxes.forEach((b) => {
-          const [x1, y1, x2, y2, cls, conf] = b;
-          ctx.strokeRect(x1 * sx, y1 * sy, (x2 - x1) * sx, (y2 - y1) * sy);
-          ctx.fillText(`${cls}:${conf.toFixed(2)}`, x1 * sx + 4, y1 * sy + 14);
-        });
-      }
-
       window.addEventListener("resize", setupOverlay);
       videoEl.addEventListener("playing", setupOverlay);
+      videoEl.addEventListener("resize", setupOverlay);   // camera changed resolution
 
       /* auto-start sending when both WS and camera are ready */
       (function watchReady() {

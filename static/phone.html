@@ -125,6 +125,9 @@ h2 { margin:0; text-align:center; font-size:18px; z-index:1; text-shadow:0 0 8px
    apart. "contain" keeps the phone's shape: a portrait phone gets side bars
    instead of being stretched or cropped. */
 #screen { width:100%; height:100%; object-fit:contain; display:block; background:#000; }
+/* boxes live on their own layer - same pixel size and fit as the video - so
+   they can move smoothly between video frames, even on a still screen */
+#boxes { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; pointer-events:none; }
 #mjpeg { display:none; }
 #idleMsg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:30px; box-sizing:border-box; color:#9aa7b4; font-size:15px; line-height:1.5; pointer-events:none; }
 
@@ -136,29 +139,36 @@ h2 { margin:0; text-align:center; font-size:18px; z-index:1; text-shadow:0 0 8px
 #phoneStatus { position:absolute; left:12px; bottom:12px; z-index:80; background:rgba(0,0,0,0.45); padding:6px 10px; border-radius:8px; color:#cfe3fb; font-weight:700; font-size:13px; backdrop-filter:blur(6px); }
 #phoneError { position:absolute; right:12px; bottom:12px; z-index:80; background: rgba(198,40,40,0.95); color:#fff; padding:6px 10px; border-radius:8px; font-weight:700; display:none; }
 
-/* ALERT (center) */
+/* ALERT - shown above the video, never on top of it: a banner in the page
+   header while the video's own frame glows red. */
 #alertBox {
   position: fixed;
-  top: 50%;
+  top: 10px;
   left: 50%;
-  transform: translate(-50%,-50%);
-  background: rgba(198,40,40,0.9);
+  transform: translateX(-50%);
+  background: rgba(198, 40, 40, 0.95);
   color: #fff;
-  padding: 24px 48px;
-  font-size: 26px;
+  padding: 8px 22px;
+  font-size: 16px;
   font-weight: 800;
-  border-radius: 16px;
+  letter-spacing: 1px;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
   display: none;
-  box-shadow: 0 0 40px rgba(0,0,0,0.6);
   z-index: 9999;
-  animation: flash 0.3s alternate infinite;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  text-align:center;
-  letter-spacing:1px;
-  border:1px solid rgba(255,255,255,0.1);
+  animation: alertPulse 0.6s ease-in-out infinite alternate;
 }
-@keyframes flash{ from{ opacity:0.6; transform: translate(-50%,-50%) scale(1); } to{ opacity:1; transform: translate(-50%,-50%) scale(1.05);} }
+@keyframes alertPulse {
+  from { box-shadow: 0 0 8px rgba(255, 59, 59, 0.35); }
+  to   { box-shadow: 0 0 26px rgba(255, 59, 59, 0.9); }
+}
+#viewer { transition: border-color .2s, box-shadow .2s; }
+#viewer.alerting {
+  border-color: #ff3b3b;
+  box-shadow: 0 0 0 2px #ff3b3b, 0 0 36px rgba(255, 59, 59, 0.55);
+}
+
 
 /* ---------- DRAWER / LOGS ---------- */
 .hamburger { position: fixed; top:12px; left:12px; z-index:60; display:flex; align-items:center; gap:8px; }
@@ -221,6 +231,7 @@ h2 { margin:0; text-align:center; font-size:18px; z-index:1; text-shadow:0 0 8px
 <div id="main">
   <div id="viewer">
     <canvas id="screen"></canvas>
+    <canvas id="boxes"></canvas>
     <img id="mjpeg" alt="">
     <div id="idleMsg">Plug your phone in with a USB cable, turn on USB debugging,<br>then press Start.</div>
     <div id="phoneStatus">Idle</div>
@@ -234,6 +245,7 @@ h2 { margin:0; text-align:center; font-size:18px; z-index:1; text-shadow:0 0 8px
   <div id="drawerFooter">Logs appear here — click any entry to expand details.</div>
 </aside>
 
+<script src="/static/boxes.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const hamburger = $('hamburger'), drawer = $('drawer'), drawerClose = $('drawerClose');
@@ -286,9 +298,12 @@ function L(m){
   entry.appendChild(meta); entry.appendChild(txt); logEl.prepend(entry);
 }
 
+let alertTimer = 0;
 function showAlert(){
   alertBox.style.display = 'block';
-  setTimeout(() => alertBox.style.display = 'none', 2000);
+  $('viewer').classList.add('alerting');
+  clearTimeout(alertTimer);          // a second alert extends the first, no flicker
+  alertTimer = setTimeout(() => { alertBox.style.display = 'none'; $('viewer').classList.remove('alerting'); }, 2500);
   try{
     const actx = new (window.AudioContext || window.webkitAudioContext)();
     const o = actx.createOscillator(), g = actx.createGain();
@@ -299,30 +314,19 @@ function showAlert(){
 }
 
 /* ---------------- boxes ----------------
-   Detection runs a few times a second; the video runs at the phone's rate.
-   The latest boxes are drawn over every frame until the next result, scaled
-   from the frame they were found in to the frame on screen. */
-let boxes = [], boxW = 0, boxH = 0;
-function drawBoxes(){
-  if(!boxes.length || !boxW) return;
-  const sx = screen.width / boxW, sy = screen.height / boxH;
-  const lw = Math.max(2, Math.round(Math.min(screen.width, screen.height) / 300));
-  sctx.lineWidth = lw;
-  sctx.strokeStyle = 'lime'; sctx.fillStyle = 'lime';
-  sctx.font = `bold ${Math.max(14, Math.round(screen.width / 55))}px Arial`;
-  for(const [x1,y1,x2,y2,cls,conf] of boxes){
-    sctx.strokeRect(x1*sx, y1*sy, (x2-x1)*sx, (y2-y1)*sy);
-    sctx.fillText(`drone ${(conf*100).toFixed(0)}%`, x1*sx + 4, Math.max(16, y1*sy - 6));
-  }
-}
+   Detection runs a few times a second; the video at the phone's rate. The box
+   layer (boxes.js) glides each drone's box between results and fades boxes in
+   and out, so they neither jump nor blink. */
+const boxes = new BoxLayer($('boxes'));
 function paint(source, w, h){
   if(screen.width !== w || screen.height !== h){ screen.width = w; screen.height = h; }
+  boxes.resize(w, h);
   sctx.drawImage(source, 0, 0, w, h);
-  drawBoxes();
   idleMsg.style.display = 'none';
 }
 function blank(){
   sctx.clearRect(0, 0, screen.width, screen.height);
+  boxes.clear();
   idleMsg.style.display = 'flex';
 }
 
@@ -433,7 +437,6 @@ function setStatus(st){
     if(!useWebCodecs) startMjpeg();
   } else {
     stopMjpeg();
-    boxes = [];
     if(decoder){ try{ decoder.reset(); }catch(e){} configured = false; waitingForKey = true; }
     blank();
     idleMsg.innerText = st.message || '';
@@ -478,7 +481,7 @@ function connect(){
     }
     // Alerts are decided by the server (debounced, logged, snapshotted);
     // the page only draws what it is told.
-    if(p.boxes !== undefined){ boxes = p.boxes; boxW = p.frame_w; boxH = p.frame_h; }
+    if(p.boxes !== undefined && p.ts !== undefined) boxes.update(p.boxes, p.frame_w, p.frame_h);
   };
   ws.onclose = () => {
     statusEl.innerText = 'Lost connection to SkyGuard, reconnecting…';

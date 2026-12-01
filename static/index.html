@@ -172,6 +172,23 @@
   .model.active .dot { background: #7CFC00; border-color: #7CFC00; }
   .panel .model[disabled] { opacity: .5; cursor: wait; transform: none; }
 
+  .panel select {
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgb(24, 29, 34);
+    box-shadow: 0 0 10px rgb(24, 29, 34);
+    color: #fff;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .panel select option { background: #111; color: #eee; }
+  .panel .hint { font-size: 12px; color: #aaa; margin-top: 6px; white-space: pre-line; }
+  .panel .hint.err { color: #ffbcbc; }
+
   #modelMsg { font-size: 12px; color: #aaa; min-height: 15px; white-space: pre-line; }
   #modelMsg.err { color: #ffbcbc; }
 
@@ -199,6 +216,11 @@
         <button class="item" onclick="location.href='/logs'">📷 Detection Logs</button>
         <button class="item" onclick="location.href='/settings'">📧 Email Alerts</button>
       </div>
+      <h2>Log storage</h2>
+      <div>
+        <select id="logLimit" aria-label="Storage limit for detection logs"></select>
+        <div class="hint" id="logUsage"></div>
+      </div>
       <h2>Detection model</h2>
       <div id="models"></div>
       <div id="modelMsg"></div>
@@ -224,7 +246,7 @@ let state = { current: null, models: [] };
 function setOpen(open) {
   settingsEl.classList.toggle("open", open);
   gear.setAttribute("aria-expanded", open);
-  if (open) loadModels();
+  if (open) { loadModels(); loadStorage(); }
 }
 gear.onclick = (e) => { e.stopPropagation(); setOpen(!settingsEl.classList.contains("open")); };
 document.addEventListener("click", (e) => { if (!settingsEl.contains(e.target)) setOpen(false); });
@@ -234,9 +256,67 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape") setOpen(fa
 function describe(p) {
   if (!p) return "";
   return "Auto-tuned: " + p.imgsz + "px · " + p.infer_fps + " fps · " +
-         (p.device === "cuda" ? "GPU" : "CPU") + (p.gpu_note ? "
-" + p.gpu_note : "");
+         (p.device === "cuda" ? "GPU" : "CPU") + (p.gpu_note ? "\n" + p.gpu_note : "");
 }
+
+/* ---------- log storage ----------
+   Captures are capped by disk space; past the limit the oldest are deleted,
+   log entries included. */
+const logLimit = document.getElementById("logLimit");
+const logUsage = document.getElementById("logUsage");
+let storage = null;
+const fmtMB = (mb) => (mb >= 1000 ? mb / 1000 + " GB" : mb + " MB");
+
+function showStorage(u) {
+  storage = u;
+  logLimit.innerHTML = "";
+  for (const mb of u.choices_mb) {
+    const o = document.createElement("option");
+    o.value = mb;
+    o.textContent = "Keep up to " + fmtMB(mb);
+    o.selected = mb === u.max_mb;
+    logLimit.append(o);
+  }
+  const used = u.bytes / 1048576;
+  logUsage.className = "hint";
+  logUsage.textContent = `${u.files} captures, ${used < 10 ? used.toFixed(1) : Math.round(used)} MB used.\n` +
+                         "The oldest are deleted past the limit.";
+}
+
+async function loadStorage() {
+  try {
+    showStorage(await (await fetch("/api/logs/storage")).json());
+  } catch (e) {
+    logUsage.className = "hint err";
+    logUsage.textContent = "Could not read log storage: " + e.message;
+  }
+}
+
+logLimit.onchange = async () => {
+  const want = parseInt(logLimit.value, 10);
+  const usedMB = storage ? storage.bytes / 1048576 : 0;
+  if (usedMB > want && !confirm(`Lowering the limit to ${fmtMB(want)} deletes the oldest captures ` +
+                                `right away (about ${Math.round(usedMB - want)} MB). Continue?`)) {
+    showStorage(storage);              // put the old choice back
+    return;
+  }
+  logUsage.className = "hint";
+  logUsage.textContent = "Applying…";
+  try {
+    const res = await fetch("/api/logs/storage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ max_mb: want }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    showStorage(data);
+  } catch (e) {
+    if (storage) showStorage(storage);
+    logUsage.className = "hint err";
+    logUsage.textContent = e.message;
+  }
+};
 
 function say(text, err) {
   modelMsg.textContent = text || "";
@@ -291,8 +371,7 @@ async function pick(m) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || res.statusText);
     state = data;
-    say("Now detecting with " + m.label + ".
-" + describe(state.profile));
+    say("Now detecting with " + m.label + ".\n" + describe(state.profile));
   } catch (e) {
     say(e.message, true);
   }

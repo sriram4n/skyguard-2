@@ -4,7 +4,7 @@ import io, json, os, sys, asyncio, time, sqlite3, struct, threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
-from collections import deque
+
 from typing import Set, Optional
 
 from fastapi import FastAPI, WebSocket, UploadFile, File, HTTPException, Request
@@ -19,6 +19,7 @@ import torch
 from ultralytics import YOLO
 
 import zoom
+import track
 import evidence
 import notify
 import tuning
@@ -88,9 +89,17 @@ LARGE_BOX_SKY = 0.50        # ...and have at least this much sky behind it
 SKY_GATE = os.environ.get("SKYGUARD_SKY_GATE", "1") != "0"
 
 # alerts
+# Alerts are decided per tracked drone (track.py), by either of two rules:
+#   strong     ALERT_FRAMES of its last 3 detections at ALERT_CONF or more;
+#   sustained  seen in SUSTAIN_HITS of its last 8 cycles, a zoomed closer look
+#              scored it SUSTAIN_ZOOM_CONF or more, and it moved. Small drones rarely
+#              reach 0.65 even zoomed, so without this a drone the screen kept
+#              boxing steadily never alerted.
 ALERT_CONF = 0.65
 ALERT_FRAMES = 2
 ALERT_COOLDOWN = 5.0
+SUSTAIN_HITS = 6
+SUSTAIN_ZOOM_CONF = 0.55     # and it must have moved - see track.Tracker.alerting
 
 # phone mirroring (capture itself lives in phone.py)
 # Pages with WebCodecs get the phone's own H.264 and decode every frame. This
@@ -344,11 +353,14 @@ def demote_large(dets, frame, width, height):
         # would suppress every real close-range drone.
         if conf >= LARGE_BOX_CONF or sky >= LARGE_BOX_SKY:
             kept.append(d)
-        else:
+        elif conf >= CONF:
             reason = "indoor-scene" if sky < LARGE_BOX_SKY else "low-confidence"
             suppressed.append(list(d) + [reason])
             print(f"[filter] suppressed a {fraction:.0%}-of-frame box "
                   f"conf={conf:.2f} sky={sky:.2f} ({reason})", flush=True)
+        # Below CONF a box was never going to be shown - detection now runs
+        # lower so the tracker can keep small drones alive - so dropping one
+        # here is not news and is not reported.
     return kept, suppressed
 
 
@@ -368,7 +380,7 @@ async def detect(frame, imgsz=None, conf=CONF):
     return _boxes_from(res)
 
 
-async def zoom_pass(frame, dets, planner, source=""):
+async def zoom_pass(frame, dets, planner, source="", tracks=()):
     """Take a closer look at one region of ``frame``.
 
     Returns the merged detections and a small dict describing what happened, so
@@ -382,7 +394,7 @@ async def zoom_pass(frame, dets, planner, source=""):
     # The crop is sized to the zoom input, so the planner has to follow the
     # profile when the model (and with it the zoom size) changes.
     planner.target_w = profile["zoom_imgsz"]
-    picked = planner.next_roi(dets, width, height)
+    picked = planner.next_roi(dets, width, height, tracks)
     if picked is None:
         return dets, None
 
@@ -393,9 +405,10 @@ async def zoom_pass(frame, dets, planner, source=""):
         return dets, None
 
     started = time.time()
-    # A patrol find stands alone, so it has to clear a higher bar than one that
-    # is confirming something the wide pass already saw.
-    floor = SWEEP_CONF if reason == "patrol" else CONF
+    # A patrol find stands alone, so it has to clear a higher bar. A follow or
+    # weak look is checking something already seen, so a low score still
+    # counts - it can keep a track alive but never start one (track.py).
+    floor = SWEEP_CONF if reason == "patrol" else track.KEEP_CONF
     found = await detect(crop, imgsz=profile["zoom_imgsz"], conf=floor)
     mapped = zoom.map_back(found, rect, crop.shape[1], crop.shape[0])
     merged = zoom.merge(dets, mapped)
@@ -408,8 +421,9 @@ async def zoom_pass(frame, dets, planner, source=""):
         "found": len(mapped),
         "new": len(merged) - len(dets),
         "ms": int((time.time() - started) * 1000),
+        "found_boxes": mapped,
     }
-    if info["new"] > 0:
+    if info["new"] > 0 and max(d[5] for d in mapped) >= CONF:
         best = max(d[5] for d in mapped)
         print(f"[{source}] zoom {reason} {gain:.1f}x -> {info['new']} new "
               f"(conf {best:.2f}, {info['ms']}ms)", flush=True)
@@ -445,11 +459,111 @@ def _maybe_email(alert: dict, snapshot):
         notify.rearm("could not schedule the send")
 
 
+class DetectionPipeline:
+    """Everything one video source carries between frames: its zoom planner
+    (and patrol position), its tracker, and its alert timing. The phone stream
+    has one; every webcam connection has its own.
+
+    One call to process() is one cycle: the wide pass, one zoom pass, the
+    large-box filter, the tracker, and the alert decision. It has no side
+    effects - raise_alert() does the saving and sending - so it can be tested
+    on its own.
+    """
+
+    def __init__(self, source: str, clock=time.time):
+        self.source = source
+        self.clock = clock
+        self.planner = zoom.ZoomPlanner(
+            target_w=ZOOM_IMGSZ, pad=ZOOM_PAD,
+            conf_low=ZOOM_CONF_LOW, conf_high=ZOOM_CONF_HIGH,
+            grid=SWEEP_GRID, overlap=SWEEP_OVERLAP, patrol=SWEEP_ENABLED,
+        )
+        self.tracker = track.Tracker()
+        self.alert_conf = ALERT_CONF
+        self._last_alert = float("-inf")
+        self._size = None
+
+    def reset(self) -> None:
+        self.planner.reset()
+        self.tracker.reset()
+
+    async def process(self, frame) -> dict:
+        height, width = frame.shape[:2]
+        if self._size != (width, height):
+            self._size = (width, height)
+            self.reset()        # rotated or resized: old positions mean nothing
+        # Low threshold on purpose: weak detections can only extend tracks.
+        dets = await detect(frame, conf=track.KEEP_CONF)
+        dets, zoom_info = await zoom_pass(frame, dets, self.planner, self.source,
+                                          self.tracker.tracks)
+        # After the merge, in frame coordinates - a zoom result mapped back can
+        # itself be a whole-frame box.
+        dets, suppressed = demote_large(dets, frame, width, height)
+        now = self.clock()
+        zi = zoom_info or {}
+        self.tracker.update(dets, now, zi.get("found_boxes", ()), zi.get("rect"),
+                            zoom_checks=zi.get("reason") in ("follow", "weak"))
+        boxes = self.tracker.visible(now)
+
+        alert = None
+        hit = self.tracker.alerting(now, self.alert_conf, ALERT_FRAMES,
+                                    SUSTAIN_HITS, SUSTAIN_ZOOM_CONF)
+        if hit is not None and now - self._last_alert > ALERT_COOLDOWN:
+            self._last_alert = now
+            hit_track, rule = hit
+            # its best recent score, not this cycle's: a steadily tracked
+            # drone may be on a weak detection at the moment it qualifies
+            best = max(max(hit_track.history), hit_track.zoom_conf)
+            alert = {"boxes": boxes, "max_conf": round(best, 3),
+                     "track": hit_track.id, "rule": rule}
+        return {"boxes": boxes, "frame_w": width, "frame_h": height,
+                "zoom": zoom_info, "suppressed": suppressed, "alert": alert}
+
+
+async def raise_alert(source: str, frame, alert: dict) -> dict:
+    """Save, log and (if armed) email one alert. Returns the page payload."""
+    snapshot = await asyncio.to_thread(evidence.save_snapshot, frame, alert["boxes"],
+                                       source, alert["max_conf"])
+    height, width = frame.shape[:2]
+    payload = {"timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+               "max_conf": alert["max_conf"], "num_boxes": len(alert["boxes"]),
+               "boxes": alert["boxes"], "frame_w": width, "frame_h": height,
+               "snapshot": snapshot, "rule": alert["rule"]}
+    print(f"[{source}] ALERT drone #{alert['track']} at {alert['max_conf']:.0%} "
+          f"({alert['rule']})", flush=True)
+    try:
+        asyncio.create_task(insert_alert({**payload, "source": source}))
+        asyncio.create_task(enforce_log_limit())
+    except Exception:
+        pass
+    _maybe_email({**payload, "source": source}, snapshot)
+    return payload
+
+
+def _delete_alert_rows(snapshots: list) -> None:
+    conn = sqlite3.connect(DB_PATH)
+    conn.executemany("DELETE FROM alerts WHERE snapshot = ?", [(s,) for s in snapshots])
+    conn.commit()
+    conn.close()
+
+
+async def enforce_log_limit() -> None:
+    """Keep logs/ within the storage limit. A deleted capture takes its log
+    entry with it, so the logs page never shows a broken image."""
+    try:
+        removed = await asyncio.to_thread(evidence.prune)
+        if removed:
+            await asyncio.to_thread(_delete_alert_rows, removed)
+    except Exception as exc:
+        print(f"[logs] could not apply the storage limit: {exc}", flush=True)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _loop
     _loop = asyncio.get_running_loop()
     await init_db()
+    await enforce_log_limit()
     yield
     if phone_stream.running:
         await asyncio.to_thread(phone_stream.stop)   # restores the phone's settings
@@ -530,11 +644,6 @@ _phone_clients: Set["_PhoneClient"] = set()
 _phone_ctl_lock = asyncio.Lock()
 _phone_detector_task: Optional[asyncio.Task] = None
 _phone_config = b""            # latest SPS/PPS, re-sent to any page that skips ahead
-_phone_zoom = zoom.ZoomPlanner(
-    target_w=ZOOM_IMGSZ, pad=ZOOM_PAD,
-    conf_low=ZOOM_CONF_LOW, conf_high=ZOOM_CONF_HIGH,
-    grid=SWEEP_GRID, overlap=SWEEP_OVERLAP, patrol=SWEEP_ENABLED,
-)
 _PACKET_KIND = {"config": 0, "key": 1, "delta": 2}
 
 
@@ -619,10 +728,8 @@ phone_stream = phone.PhoneStream(_on_phone_event)
 
 async def _phone_detector():
     """Detection on the phone stream: newest frame only, at the tuned rate."""
-    window = deque(maxlen=ALERT_FRAMES)
-    last_alert = 0.0
+    pipeline = DetectionPipeline("phone")
     last_seq = -1
-    _phone_zoom.reset()
     while phone_stream.running:
         frame, seq = phone_stream.latest_frame()
         if frame is None or seq == last_seq:
@@ -632,36 +739,20 @@ async def _phone_detector():
         started = time.time()
         try:
             img = await asyncio.to_thread(frame.to_ndarray, format="bgr24")
-            height, width = img.shape[:2]
-            detections = await detect(img, conf=CONF)
-            detections, zoom_info = await zoom_pass(img, detections, _phone_zoom, "phone")
-            # After the merge, in frame coordinates - a zoom result mapped back
-            # can itself be a whole-frame box.
-            detections, suppressed = demote_large(detections, img, width, height)
+            result = await pipeline.process(img)
         except Exception as exc:
             print("Phone inference error:", exc, flush=True)
             await asyncio.sleep(0.5)
             continue
 
-        _phone_text({"boxes": detections, "frame_w": width, "frame_h": height,
-                     "ts": time.time(), "zoom": zoom_info, "suppressed": suppressed,
+        _phone_text({"boxes": result["boxes"], "frame_w": result["frame_w"],
+                     "frame_h": result["frame_h"], "ts": time.time(),
+                     "zoom": result["zoom"], "suppressed": result["suppressed"],
                      "infer_ms": int((time.time() - started) * 1000)})
-
-        max_conf = max((b[5] for b in detections), default=0.0)
-        window.append(max_conf)
-        if (len(window) == ALERT_FRAMES and all(c >= ALERT_CONF for c in window)
-                and time.time() - last_alert > ALERT_COOLDOWN):
-            last_alert = time.time()
+        if result["alert"]:
             try:
-                snapshot = await asyncio.to_thread(evidence.save_snapshot, img, detections,
-                                                   "phone", max_conf)
-                alert_payload = {"timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                                 "max_conf": max_conf, "num_boxes": len(detections),
-                                 "boxes": detections, "frame_w": width, "frame_h": height,
-                                 "snapshot": snapshot}
-                _phone_text({"alert": True, "payload": alert_payload})
-                _maybe_email({**alert_payload, "source": "phone"}, snapshot)
-                asyncio.create_task(insert_alert({**alert_payload, "source": "phone"}))
+                payload = await raise_alert("phone", img, result["alert"])
+                _phone_text({"alert": True, "payload": payload})
             except Exception as exc:
                 print("Phone alert error:", exc, flush=True)
 
@@ -770,13 +861,10 @@ async def phone_preview():
 
 # ----------------- Webcam WS (browser sends JPEG frames) -----------------
 # For each websocket client we create a frame_queue and inference worker similar to the webcam flow used earlier.
-async def inference_worker_ws(model, frame_queue: asyncio.Queue, result_queue: asyncio.Queue):
-    # One planner per connection, so each browser keeps its own patrol position.
-    planner = zoom.ZoomPlanner(
-        target_w=ZOOM_IMGSZ, pad=ZOOM_PAD,
-        conf_low=ZOOM_CONF_LOW, conf_high=ZOOM_CONF_HIGH,
-        grid=SWEEP_GRID, overlap=SWEEP_OVERLAP, patrol=SWEEP_ENABLED,
-    )
+async def inference_worker_ws(pipeline: "DetectionPipeline", frame_queue: asyncio.Queue,
+                              result_queue: asyncio.Queue):
+    # One pipeline per connection, so each browser keeps its own tracks and
+    # patrol position.
     last_cycle = 0.0
     while True:
         # Hold to the tuned rate. The page is told to send at this rate anyway,
@@ -792,17 +880,13 @@ async def inference_worker_ws(model, frame_queue: asyncio.Queue, result_queue: a
         last_cycle = time.time()
 
         try:
-            detections = await detect(frame, conf=CONF)
-            detections, zoom_info = await zoom_pass(frame, detections, planner, "webcam")
-            # After the merge, in frame coordinates - a zoom result mapped back
-            # can itself be a whole-frame box.
-            fh, fw = frame.shape[:2]
-            detections, suppressed = demote_large(detections, frame, fw, fh)
+            result = await pipeline.process(frame)
+            if result["alert"]:
+                result["alert_payload"] = await raise_alert("webcam", frame, result["alert"])
         except Exception as e:
-            await result_queue.put({"boxes":[],"error":str(e)}); continue
-
-        await result_queue.put({"boxes":detections,"ts":time.time(),"zoom":zoom_info,
-                                "frame":frame,"suppressed":suppressed})
+            await result_queue.put({"boxes": [], "error": str(e), "ts": time.time()}); continue
+        result["ts"] = time.time()
+        await result_queue.put(result)
 
 @app.websocket("/ws_webcam")
 async def ws_webcam(ws: WebSocket):
@@ -821,11 +905,8 @@ async def ws_webcam(ws: WebSocket):
         pass
     frame_queue = asyncio.Queue(maxsize=2)
     result_queue = asyncio.Queue(maxsize=2)
-    worker = asyncio.create_task(inference_worker_ws(model, frame_queue, result_queue))
-
-    recent_max_conf = deque(maxlen=ALERT_FRAMES)
-    last_alert_time = 0.0
-    alert_conf = float(ALERT_CONF)
+    pipeline = DetectionPipeline("webcam")
+    worker = asyncio.create_task(inference_worker_ws(pipeline, frame_queue, result_queue))
 
     # keep track of last frame dims
     last_w = 640; last_h = 360
@@ -863,29 +944,14 @@ async def ws_webcam(ws: WebSocket):
                     await ws.send_text(json.dumps({"profile": public_profile()}))
 
                 if res is not None:
-                    boxes = res.get("boxes", [])
-                    # send JSON
-                    await ws.send_text(json.dumps({"boxes": boxes, "frame_w": last_w, "frame_h": last_h, "ts": res.get("ts", time.time()), "zoom": res.get("zoom"), "suppressed": res.get("suppressed", [])}))
-                    # alert debounce
-                    max_conf=0.0
-                    for b in boxes:
-                        try:
-                            if float(b[5])>max_conf: max_conf=float(b[5])
-                        except: pass
-                    recent_max_conf.append(max_conf)
-                    should_alert = (len(recent_max_conf) == ALERT_FRAMES and all(c >= alert_conf for c in recent_max_conf))
-                    now=time.time()
-                    if should_alert and (now - last_alert_time >= ALERT_COOLDOWN):
-                        last_alert_time = now
-                        snapshot = await asyncio.to_thread(evidence.save_snapshot, res.get("frame"), boxes, "webcam", max_conf)
-                        payload = {"timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "max_conf": float(max_conf), "num_boxes": int(len(boxes)), "boxes": boxes, "snapshot": snapshot}
-                        try:
-                            asyncio.create_task(insert_alert({**payload, "source": "webcam"}))
-                        except: pass
-                        _maybe_email({**payload, "source": "webcam"}, snapshot)
-                        try:
-                            await ws.send_text(json.dumps({"alert": True, "payload": payload}))
-                        except: pass
+                    # the result's own size: the boxes are in its coordinates
+                    await ws.send_text(json.dumps({
+                        "boxes": res.get("boxes", []),
+                        "frame_w": res.get("frame_w", last_w), "frame_h": res.get("frame_h", last_h),
+                        "ts": res["ts"], "zoom": res.get("zoom"),
+                        "suppressed": res.get("suppressed", [])}))
+                    if res.get("alert_payload"):
+                        await ws.send_text(json.dumps({"alert": True, "payload": res["alert_payload"]}))
                 else:
                     # no result yet
                     await ws.send_text(json.dumps({"boxes": [], "frame_w": last_w, "frame_h": last_h}))
@@ -898,10 +964,10 @@ async def ws_webcam(ws: WebSocket):
                             # A client may raise the bar but never lower it. The
                             # page used to send 0.60, silently overriding the
                             # server's 0.65 - which is why alerts fired at 0.61.
-                            try: alert_conf = max(float(ALERT_CONF), float(obj["alert_conf"]))
+                            try: pipeline.alert_conf = max(float(ALERT_CONF), float(obj["alert_conf"]))
                             except: pass
                         # server acks
-                        await ws.send_text(json.dumps({"config_ack": True, "alert_conf": alert_conf}))
+                        await ws.send_text(json.dumps({"config_ack": True, "alert_conf": pipeline.alert_conf}))
                 except Exception:
                     pass
             else:
@@ -930,7 +996,7 @@ async def logs_image(relpath: str):
     return FileResponse(path, media_type="image/jpeg")
 
 
-def _logs_html(rows: list, source: str, limit: int) -> str:
+def _logs_html(rows: list, source: str, limit: int, storage: dict) -> str:
     import html as _html
 
     def tab(label, value):
@@ -947,7 +1013,9 @@ def _logs_html(rows: list, source: str, limit: int) -> str:
         boxes = r.get("num_boxes", 0)
         if r.get("snapshot"):
             img_url = "/logs/img/" + r["snapshot"]
-            media = '<a href="' + img_url + '" target="_blank"><img src="' + img_url + '" loading="lazy" alt="detection snapshot"></a>'
+            media = ('<a href="' + img_url + '" target="_blank"><img src="' + img_url
+                     + '" loading="lazy" alt="detection snapshot" onerror="this.parentNode.outerHTML='
+                     + "'<div class=noimg>image no longer on disk</div>'" + '"></a>')
         else:
             media = '<div class="noimg">no image saved<br><span>(from before snapshots were added)</span></div>'
         parts = [
@@ -993,10 +1061,13 @@ def _logs_html(rows: list, source: str, limit: int) -> str:
         '.empty { color:var(--text-muted); }'
     )
 
+    used_mb = storage["bytes"] / (1024 * 1024)
     header = (
         '<h1>Detection Logs</h1>'
         '<div class="sub"><a href="/">&larr; Home</a> &middot; ' + str(len(rows)) + ' shown, newest first '
-        '&middot; each alert is saved as an annotated JPEG under <code>logs/</code></div>'
+        '&middot; each alert is saved as an annotated JPEG under <code>logs/</code><br>'
+        + f'{storage["files"]} captures using {used_mb:.0f} MB of {storage["max_mb"]} MB '
+        '&middot; past the limit the oldest are deleted (change it in Settings on the home page)</div>'
     )
     tabs = '<div class="tabs">' + tab("All", "") + tab("Phone", "phone") + tab("Webcam", "webcam") + '</div>'
 
@@ -1016,7 +1087,29 @@ async def logs_page(limit: int = 60, source: str = ""):
     rows = await get_recent_alerts(limit)
     if source in ("phone", "webcam"):
         rows = [r for r in rows if r.get("source") == source]
-    return HTMLResponse(_logs_html(rows, source, limit))
+    storage = await asyncio.to_thread(evidence.usage)
+    return HTMLResponse(_logs_html(rows, source, limit, storage))
+
+
+class LogLimit(BaseModel):
+    max_mb: int
+
+
+@app.get("/api/logs/storage")
+async def logs_storage():
+    return await asyncio.to_thread(evidence.usage)
+
+
+@app.post("/api/logs/storage")
+async def logs_storage_set(request: Request, body: LogLimit):
+    _require_local(request)
+    try:
+        removed = await asyncio.to_thread(evidence.set_limit_mb, body.max_mb)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if removed:
+        await asyncio.to_thread(_delete_alert_rows, removed)
+    return await asyncio.to_thread(evidence.usage)
 
 
 # ----------------- email alerts ---------------------------------------------
