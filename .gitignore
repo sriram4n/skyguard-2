@@ -17,3 +17,6 @@ logs/
 
 # email settings - contains an SMTP app password, never commit
 notify.json
+
+# which detection model is selected (written by the settings menu)
+model.json

@@ -32,7 +32,16 @@ torch.set_num_threads(max(1, (os.cpu_count() or 4) // 2))
 # works no matter which directory it was started from.
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-MODEL_PATH = BASE_DIR / "best.pt"
+MODEL_PATH = BASE_DIR / "best.pt"          # default, and the fallback
+MODEL_CHOICE_PATH = BASE_DIR / "model.json" # remembers the pick across restarts
+# Friendly names for the weights we know about. Any other .pt dropped into this
+# folder is still offered, under its file name. All of these are single-class
+# "drone" detectors, so they share every stage of the pipeline below.
+KNOWN_MODELS = {
+    "best.pt":         ("YOLOv8x", "most accurate, slowest"),
+    "yolo11sDrone.pt": ("YOLO11s", "balanced"),
+    "yolo11nDrone.pt": ("YOLO11n", "fastest, lightest"),
+}
 IMG_SIZE = 224            # model input
 CONF = 0.35
 
@@ -100,8 +109,63 @@ DB_PATH = BASE_DIR / "alerts.db"
 DEVICE = os.environ.get("SKYGUARD_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
 # ---------------------------------------
 
+# ----------------- model selection ------------------------------------------
+def available_models():
+    """Every .pt weight file in the project folder, known ones first."""
+    order = list(KNOWN_MODELS)
+    files = sorted(p.name for p in BASE_DIR.glob("*.pt") if p.is_file())
+    files.sort(key=lambda n: (order.index(n) if n in order else len(order), n.lower()))
+    out = []
+    for name in files:
+        label, note = KNOWN_MODELS.get(name, (Path(name).stem, ""))
+        size_mb = round((BASE_DIR / name).stat().st_size / 1e6, 1)
+        out.append({"file": name, "label": label, "note": note, "size_mb": size_mb})
+    return out
+
+
+def _saved_choice():
+    try:
+        name = json.loads(MODEL_CHOICE_PATH.read_text(encoding="utf-8")).get("file")
+    except (OSError, ValueError, AttributeError):
+        return None
+    # only ever a bare file name in this folder - never a path
+    if isinstance(name, str) and name == Path(name).name and (BASE_DIR / name).is_file():
+        return name
+    return None
+
+
+def _save_choice(name: str):
+    try:
+        MODEL_CHOICE_PATH.write_text(json.dumps({"file": name}), encoding="utf-8")
+    except OSError as exc:
+        print(f"[model] could not remember the choice: {exc}", flush=True)
+
+
+def _load_weights(path: Path):
+    """Load one weight file and warm it up, so the first real frame isn't slow."""
+    loaded = YOLO(str(path))
+    if getattr(loaded, "task", "detect") != "detect":
+        raise ValueError(f"{path.name} is a '{loaded.task}' model, not a detector")
+    dummy = np.zeros((IMG_SIZE, IMG_SIZE, 3), dtype=np.uint8)
+    loaded.predict(source=dummy, imgsz=IMG_SIZE, conf=CONF, device=DEVICE, verbose=False)
+    return loaded
+
+
 # load model once
 def load_model():
+    global MODEL_NAME
+    choice = _saved_choice()
+    if choice and choice != MODEL_PATH.name:
+        try:
+            print(f"Loading YOLO model: {BASE_DIR / choice} (device: {DEVICE})", flush=True)
+            loaded = _load_weights(BASE_DIR / choice)
+            MODEL_NAME = choice
+            print("Model loaded.", flush=True)
+            return loaded
+        except Exception as exc:
+            print(f"[model] could not load {choice} ({exc}); falling back to "
+                  f"{MODEL_PATH.name}", file=sys.stderr, flush=True)
+
     if not MODEL_PATH.exists():
         print(
             "\n" + "!" * 62 +
@@ -117,10 +181,39 @@ def load_model():
 
     print(f"Loading YOLO model: {MODEL_PATH} (device: {DEVICE})", flush=True)
     loaded = YOLO(str(MODEL_PATH))
+    MODEL_NAME = MODEL_PATH.name
     print("Model loaded.", flush=True)
     return loaded
 
+MODEL_NAME = MODEL_PATH.name
 model = load_model()
+_model_switch_lock = asyncio.Lock()
+
+
+async def switch_model(name: str):
+    """Swap the live detector for another weight file.
+
+    The new weights are loaded and warmed up off the event loop while the old
+    model keeps serving frames; only then is the reference swapped. detect()
+    reads the global at call time, so the phone loop, every webcam socket and
+    the zoom pass all pick up the new model on their very next frame - the same
+    pipeline, thresholds, filters and alerting as before.
+    """
+    global model, MODEL_NAME
+    if name not in {m["file"] for m in available_models()}:
+        raise HTTPException(status_code=404, detail=f"No model named {name!r}.")
+    async with _model_switch_lock:
+        if name == MODEL_NAME:
+            return
+        print(f"[model] switching {MODEL_NAME} -> {name}", flush=True)
+        started = time.time()
+        try:
+            loaded = await asyncio.to_thread(_load_weights, BASE_DIR / name)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not load {name}: {exc}")
+        model, MODEL_NAME = loaded, name
+        _save_choice(name)
+        print(f"[model] now using {name} ({time.time() - started:.1f}s)", flush=True)
 
 # ----------------- detection ------------------------------------------------
 def _boxes_from(res, min_conf=0.0):
@@ -785,8 +878,27 @@ def _require_local(request: Request) -> None:
     if host not in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"):
         raise HTTPException(
             status_code=403,
-            detail="Email settings can only be changed from the computer running SkyGuard.",
+            detail="Settings can only be changed from the computer running SkyGuard.",
         )
+
+
+# ----------------- model selection API ---------------------------------------
+class ModelRequest(BaseModel):
+    file: str
+
+
+@app.get("/api/model")
+async def model_get():
+    return {"current": MODEL_NAME, "models": available_models()}
+
+
+@app.post("/api/model")
+async def model_set(request: Request, body: ModelRequest):
+    # Localhost-only, like the email settings: anyone on the wifi could
+    # otherwise swap the detector out from under you.
+    _require_local(request)
+    await switch_model(body.file)
+    return {"current": MODEL_NAME, "models": available_models()}
 
 
 class NotifySettings(BaseModel):

@@ -107,10 +107,79 @@
     font-size: 14px;
   }
 
+  /* ---------- settings (top-right, mirrors the brand box) ---------- */
+  .settings {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    z-index: 10000;
+  }
+  .settings .gear {
+    padding: 9px 14px;
+    font-size: 14px;
+  }
+  .settings .gear:hover { transform: scale(1.04); }
+
+  .panel {
+    display: none;
+    position: absolute;
+    top: calc(100% + 10px);
+    right: 0;
+    width: 280px;
+    padding: 14px;
+    border-radius: 10px;
+    background: rgba(17, 17, 17, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+    text-align: left;
+  }
+  .settings.open .panel { display: block; }
+
+  .panel h2 {
+    margin: 4px 0 8px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+    color: #aaa;
+  }
+  .panel h2 + * { margin-bottom: 14px; }
+  .panel .item {
+    display: block;
+    width: 100%;
+    margin-bottom: 8px;
+    padding: 9px 12px;
+    font-size: 14px;
+    text-align: left;
+  }
+  .panel .item:hover { transform: scale(1.02); }
+
+  .panel .model {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .model .name { font-weight: 700; }
+  .model .note { display: block; font-size: 12px; font-weight: 400; color: #aaa; letter-spacing: 0; }
+  .model .dot {
+    width: 10px; height: 10px; flex: none;
+    border-radius: 50%;
+    border: 1px solid #555;
+  }
+  .model.active { border-color: #3f6d99; background: rgba(63, 185, 255, 0.10); }
+  .model.active .dot { background: #7CFC00; border-color: #7CFC00; }
+  .panel .model[disabled] { opacity: .5; cursor: wait; transform: none; }
+
+  #modelMsg { font-size: 12px; color: #aaa; min-height: 15px; }
+  #modelMsg.err { color: #ffbcbc; }
+
   /* responsive tweak: move brand box slightly for very small screens */
   @media (max-width: 420px) {
     .brand-box { top: 8px; left: 8px; padding: 8px 10px; }
     .brand-box .brand-text { font-size: 14px; }
+    .settings { top: 8px; right: 8px; }
   }
 </style>
 </head>
@@ -121,15 +190,104 @@
     <h1 class="brand-text">SkyGuard.</h1>
   </div>
 
+  <!-- Top-right settings menu -->
+  <div class="settings" id="settings">
+    <button class="gear" id="gear" aria-expanded="false" aria-controls="panel">⚙ Settings</button>
+    <div class="panel" id="panel">
+      <h2>General</h2>
+      <div>
+        <button class="item" onclick="location.href='/logs'">📷 Detection Logs</button>
+        <button class="item" onclick="location.href='/settings'">📧 Email Alerts</button>
+      </div>
+      <h2>Detection model</h2>
+      <div id="models"></div>
+      <div id="modelMsg"></div>
+    </div>
+  </div>
+
   <div class="container">
     <h1>Choose Mode</h1>
     <div class="buttons">
       <button onclick="location.href='/phone'">📱 Phone Stream</button>
       <button onclick="location.href='/webcam'">🎥 Webcam Stream</button>
-      <button onclick="location.href='/logs'">📷 Detection Logs</button>
-      <button onclick="location.href='/settings'">📧 Email Alerts</button>
     </div>
     <p class="small">Made with &lt;3 ~ Sriram</p>
   </div>
+
+<script>
+const settingsEl = document.getElementById("settings");
+const gear = document.getElementById("gear");
+const modelsEl = document.getElementById("models");
+const modelMsg = document.getElementById("modelMsg");
+let state = { current: null, models: [] };
+
+function setOpen(open) {
+  settingsEl.classList.toggle("open", open);
+  gear.setAttribute("aria-expanded", open);
+  if (open) loadModels();
+}
+gear.onclick = (e) => { e.stopPropagation(); setOpen(!settingsEl.classList.contains("open")); };
+document.addEventListener("click", (e) => { if (!settingsEl.contains(e.target)) setOpen(false); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") setOpen(false); });
+
+function say(text, err) {
+  modelMsg.textContent = text || "";
+  modelMsg.className = err ? "err" : "";
+}
+
+function renderModels(busy) {
+  modelsEl.innerHTML = "";
+  if (!state.models.length) { say("No .pt model files found.", true); return; }
+  for (const m of state.models) {
+    const b = document.createElement("button");
+    b.className = "item model" + (m.file === state.current ? " active" : "");
+    b.disabled = !!busy;
+    b.title = m.file + " · " + m.size_mb + " MB";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    const text = document.createElement("span");
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = m.label;
+    const note = document.createElement("span");
+    note.className = "note";
+    note.textContent = [m.note, m.file].filter(Boolean).join(" · ");
+    text.append(name, note);
+    b.append(dot, text);
+    b.onclick = (e) => { e.stopPropagation(); pick(m); };
+    modelsEl.append(b);
+  }
+}
+
+async function loadModels() {
+  try {
+    const res = await fetch("/api/model");
+    state = await res.json();
+    renderModels(false);
+  } catch (e) {
+    say("Could not load models: " + e.message, true);
+  }
+}
+
+async function pick(m) {
+  if (m.file === state.current) return;
+  renderModels(true);
+  say("Loading " + m.label + "…");
+  try {
+    const res = await fetch("/api/model", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file: m.file }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    state = data;
+    say("Now detecting with " + m.label + ".");
+  } catch (e) {
+    say(e.message, true);
+  }
+  renderModels(false);
+}
+</script>
 </body>
 </html>
