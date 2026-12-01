@@ -1,6 +1,6 @@
 # server.py
 # Unified FastAPI: phone MJPEG + phone WS + webcam WS (browser sends frames -> server runs YOLO -> returns JSON)
-import io, json, os, sys, asyncio, time, sqlite3, subprocess
+import io, json, os, sys, asyncio, time, sqlite3, struct, threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timezone
@@ -21,6 +21,8 @@ from ultralytics import YOLO
 import zoom
 import evidence
 import notify
+import tuning
+import phone
 
 # ultralytics sets OMP_NUM_THREADS=1 when imported; inference is only fast
 # here because torch is imported first. Make that explicit rather than
@@ -42,6 +44,10 @@ KNOWN_MODELS = {
     "yolo11sDrone.pt": ("YOLO11s", "balanced"),
     "yolo11nDrone.pt": ("YOLO11n", "fastest, lightest"),
 }
+# IMG_SIZE, ZOOM_IMGSZ and INFER_MAX_FPS below are the values tuned for best.pt
+# on a CPU. They are only the fallback now: tuning.py benchmarks whichever model
+# is loaded and picks the live values (see PROFILE), giving smaller models and
+# GPUs a larger input and a higher frame rate.
 IMG_SIZE = 224            # model input
 CONF = 0.35
 
@@ -86,16 +92,12 @@ ALERT_CONF = 0.65
 ALERT_FRAMES = 2
 ALERT_COOLDOWN = 5.0
 
-# phone capture (LANDSCAPE)
-PHONE_WIDTH = 1280
-PHONE_HEIGHT = 720
-PHONE_BITRATE = "6000000"
-
-# preview (small JPEG for web)
-PREVIEW_OUT_W = 640
-PREVIEW_OUT_H = 360
-PREVIEW_JPEG_QUALITY = 60
-PREVIEW_MAX_FPS = 8    # how often MJPEG updates
+# phone mirroring (capture itself lives in phone.py)
+# Pages with WebCodecs get the phone's own H.264 and decode every frame. This
+# JPEG stream is only the fallback for browsers without it.
+PHONE_PREVIEW_FPS = 20
+PHONE_PREVIEW_MAX_SIDE = 1280
+PHONE_PREVIEW_QUALITY = 80
 
 # inference throttle (server-side)
 # A cycle is now two inferences - the wide pass plus one zoom pass - so it needs
@@ -107,6 +109,12 @@ DB_PATH = BASE_DIR / "alerts.db"
 # 'cuda' when a GPU build of torch is installed, otherwise 'cpu'.
 # Override with SKYGUARD_DEVICE=cpu to force CPU inference.
 DEVICE = os.environ.get("SKYGUARD_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
+
+# One inference at a time. A YOLO object is not safe to call from two threads
+# at once (the phone and a webcam could), and the benchmark that tunes a newly
+# selected model needs the machine to itself - measured while live detection
+# competes for the CPU, it reads slow and picks a needlessly low resolution.
+_predict_lock = threading.Lock()
 # ---------------------------------------
 
 # ----------------- model selection ------------------------------------------
@@ -141,14 +149,35 @@ def _save_choice(name: str):
         print(f"[model] could not remember the choice: {exc}", flush=True)
 
 
+def _fallback_profile():
+    return {"tier": "unknown", "device": "cuda" if str(DEVICE).startswith("cuda") else "cpu",
+            "gpu": None, "imgsz": IMG_SIZE, "zoom_imgsz": ZOOM_IMGSZ,
+            "infer_fps": INFER_MAX_FPS, "send_fps": int(INFER_MAX_FPS),
+            "capture_w": 1280, "capture_h": 720, "cycle_ms": None, "tried": []}
+
+
 def _load_weights(path: Path):
-    """Load one weight file and warm it up, so the first real frame isn't slow."""
+    """Load one weight file and tune for it.
+
+    The benchmark in tuning.choose() doubles as the warm-up, so the first real
+    frame isn't slow either. If tuning fails for any reason the model still
+    loads, on the conservative best.pt settings.
+    """
     loaded = YOLO(str(path))
     if getattr(loaded, "task", "detect") != "detect":
         raise ValueError(f"{path.name} is a '{loaded.task}' model, not a detector")
-    dummy = np.zeros((IMG_SIZE, IMG_SIZE, 3), dtype=np.uint8)
-    loaded.predict(source=dummy, imgsz=IMG_SIZE, conf=CONF, device=DEVICE, verbose=False)
-    return loaded
+    try:
+        # Live detection pauses for the second or two this takes; the video
+        # itself keeps playing.
+        with _predict_lock:
+            profile = tuning.choose(loaded, DEVICE)
+    except Exception as exc:
+        print(f"[tuning] benchmark failed ({exc}); using the default settings", flush=True)
+        profile = _fallback_profile()
+    print(f"[tuning] {path.name}: {profile['imgsz']}px wide / {profile['zoom_imgsz']}px zoom, "
+          f"{profile['infer_fps']} fps (cycle {profile['cycle_ms']}ms on {profile['device']}), "
+          f"camera {profile['capture_w']}x{profile['capture_h']}", flush=True)
+    return loaded, profile
 
 
 # load model once
@@ -180,14 +209,32 @@ def load_model():
         raise SystemExit(1)
 
     print(f"Loading YOLO model: {MODEL_PATH} (device: {DEVICE})", flush=True)
-    loaded = YOLO(str(MODEL_PATH))
+    loaded = _load_weights(MODEL_PATH)
     MODEL_NAME = MODEL_PATH.name
     print("Model loaded.", flush=True)
     return loaded
 
+def _gpu_note():
+    """Say so when an NVIDIA GPU is sitting idle because torch can't use it."""
+    gpu = tuning.nvidia_gpu()
+    if gpu and not str(DEVICE).startswith("cuda"):
+        return (f"{gpu} found, but this PyTorch build is CPU-only. Start SkyGuard "
+                "with --gpu (python launcher.py --gpu) to use it.")
+    return None
+
 MODEL_NAME = MODEL_PATH.name
-model = load_model()
+model, PROFILE = load_model()
+PROFILE_VERSION = 1          # bumped on every switch, so open streams re-sync
 _model_switch_lock = asyncio.Lock()
+if _gpu_note():
+    print("[tuning] " + _gpu_note(), flush=True)
+
+
+def public_profile():
+    """What the pages are told: the active model and how it is being driven."""
+    label = KNOWN_MODELS.get(MODEL_NAME, (Path(MODEL_NAME).stem, ""))[0]
+    return {**PROFILE, "model": MODEL_NAME, "label": label,
+            "version": PROFILE_VERSION, "gpu_note": _gpu_note()}
 
 
 async def switch_model(name: str):
@@ -198,8 +245,13 @@ async def switch_model(name: str):
     reads the global at call time, so the phone loop, every webcam socket and
     the zoom pass all pick up the new model on their very next frame - the same
     pipeline, thresholds, filters and alerting as before.
+
+    The model, its tuned profile and the version are swapped together, so no
+    frame ever runs one model at another model's resolution. If a stream is
+    running while the benchmark does, the two share the CPU and the benchmark
+    reads slow - which errs toward a lower frame rate, the safe side.
     """
-    global model, MODEL_NAME
+    global model, MODEL_NAME, PROFILE, PROFILE_VERSION
     if name not in {m["file"] for m in available_models()}:
         raise HTTPException(status_code=404, detail=f"No model named {name!r}.")
     async with _model_switch_lock:
@@ -208,11 +260,13 @@ async def switch_model(name: str):
         print(f"[model] switching {MODEL_NAME} -> {name}", flush=True)
         started = time.time()
         try:
-            loaded = await asyncio.to_thread(_load_weights, BASE_DIR / name)
+            loaded, profile = await asyncio.to_thread(_load_weights, BASE_DIR / name)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Could not load {name}: {exc}")
-        model, MODEL_NAME = loaded, name
+        model, MODEL_NAME, PROFILE = loaded, name, profile
+        PROFILE_VERSION += 1
         _save_choice(name)
+        _phone_text({"profile": public_profile()})   # webcam pages re-sync on their next frame
         print(f"[model] now using {name} ({time.time() - started:.1f}s)", flush=True)
 
 # ----------------- detection ------------------------------------------------
@@ -298,15 +352,17 @@ def demote_large(dets, frame, width, height):
     return kept, suppressed
 
 
-async def detect(frame, imgsz=IMG_SIZE, conf=CONF):
+async def detect(frame, imgsz=None, conf=CONF):
     """One inference, off the event loop.
 
     verbose=False matters: without it ultralytics prints a line for every single
     frame, which on a 3 fps stream is a line every third of a second.
     """
+    size = imgsz or PROFILE["imgsz"]
     def _run():
-        return model.predict(source=frame, imgsz=imgsz, conf=conf,
-                             device=DEVICE, verbose=False)
+        with _predict_lock:
+            return model.predict(source=frame, imgsz=size, conf=conf,
+                                 device=DEVICE, verbose=False)
     results = await asyncio.to_thread(_run)
     res = results[0] if isinstance(results, (list, tuple)) else results
     return _boxes_from(res)
@@ -322,6 +378,10 @@ async def zoom_pass(frame, dets, planner, source=""):
     if not ZOOM_ENABLED or planner is None or frame is None:
         return dets, None
     height, width = frame.shape[:2]
+    profile = PROFILE
+    # The crop is sized to the zoom input, so the planner has to follow the
+    # profile when the model (and with it the zoom size) changes.
+    planner.target_w = profile["zoom_imgsz"]
     picked = planner.next_roi(dets, width, height)
     if picked is None:
         return dets, None
@@ -336,11 +396,11 @@ async def zoom_pass(frame, dets, planner, source=""):
     # A patrol find stands alone, so it has to clear a higher bar than one that
     # is confirming something the wide pass already saw.
     floor = SWEEP_CONF if reason == "patrol" else CONF
-    found = await detect(crop, imgsz=ZOOM_IMGSZ, conf=floor)
+    found = await detect(crop, imgsz=profile["zoom_imgsz"], conf=floor)
     mapped = zoom.map_back(found, rect, crop.shape[1], crop.shape[0])
     merged = zoom.merge(dets, mapped)
 
-    gain = zoom.detail_gain(x2 - x1, width, IMG_SIZE, ZOOM_IMGSZ)
+    gain = zoom.detail_gain(x2 - x1, width, profile["imgsz"], profile["zoom_imgsz"])
     info = {
         "rect": [x1, y1, x2, y2],
         "reason": reason,
@@ -387,8 +447,12 @@ def _maybe_email(alert: dict, snapshot):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _loop
+    _loop = asyncio.get_running_loop()
     await init_db()
     yield
+    if phone_stream.running:
+        await asyncio.to_thread(phone_stream.stop)   # restores the phone's settings
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -452,184 +516,256 @@ def _get_recent_alerts_sync(limit: int):
 async def get_recent_alerts(limit: int = 50):
     return await asyncio.to_thread(_get_recent_alerts_sync, limit)
 
-# ----------------- Phone (ADB) preview + detector broadcast -----------------
-_phone_task: Optional[asyncio.Task] = None
-_phone_running = False
-_phone_clients: Set[WebSocket] = set()
-_PHONE_ALERT_DEQUE = deque(maxlen=ALERT_FRAMES)
-_PHONE_LAST_ALERT_TS = 0.0
-_latest_phone_jpeg = None
-_latest_phone_jpeg_lock = asyncio.Lock()
-_latest_phone_event = asyncio.Event()
+# ----------------- Phone (USB mirroring via scrcpy) ---------------------------
+# phone.py keeps the phone mirrored on its own thread and decodes every frame.
+# This side does three independent things with that, so none can hold up
+# another - the old loop did all of them in one sequence, which is where the
+# ever-growing lag came from:
+#   1. forwards the phone's H.264 packets to each open page, which decodes them
+#      itself (WebCodecs): full frame rate, and next to no CPU here;
+#   2. runs detection on the newest frame at the tuned rate, skipping the rest;
+#   3. serves /phone_preview, a JPEG fallback for browsers without WebCodecs.
+_loop: Optional[asyncio.AbstractEventLoop] = None
+_phone_clients: Set["_PhoneClient"] = set()
+_phone_ctl_lock = asyncio.Lock()
+_phone_detector_task: Optional[asyncio.Task] = None
+_phone_config = b""            # latest SPS/PPS, re-sent to any page that skips ahead
 _phone_zoom = zoom.ZoomPlanner(
     target_w=ZOOM_IMGSZ, pad=ZOOM_PAD,
     conf_low=ZOOM_CONF_LOW, conf_high=ZOOM_CONF_HIGH,
     grid=SWEEP_GRID, overlap=SWEEP_OVERLAP, patrol=SWEEP_ENABLED,
 )
+_PACKET_KIND = {"config": 0, "key": 1, "delta": 2}
 
-async def _broadcast_json_to_phone_clients(payload: dict):
-    if not _phone_clients: return
-    txt = json.dumps(payload)
-    dead=[]
-    for ws in list(_phone_clients):
+
+class _PhoneClient:
+    """One open phone page.
+
+    Everything to it goes through a bounded queue. A page that falls behind
+    (a slow machine, a background tab) has its backlog thrown away and resumes
+    at the next key frame - at most two seconds away - instead of drifting
+    further and further behind live.
+    """
+
+    def __init__(self, ws: WebSocket, video: bool):
+        self.ws = ws
+        self.video = video
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=120)
+        self.need_key = True
+
+    def _put(self, item) -> bool:
         try:
-            await ws.send_text(txt)
-        except Exception:
-            dead.append(ws)
-    for d in dead: _phone_clients.discard(d)
+            self.queue.put_nowait(item)
+            return True
+        except asyncio.QueueFull:
+            while not self.queue.empty():
+                self.queue.get_nowait()
+            self.need_key = True
+            return False
 
-async def _phone_loop(width=PHONE_WIDTH, height=PHONE_HEIGHT, bitrate=PHONE_BITRATE):
-    # simplified phone loop - reads raw frames via adb|ffmpeg -> small preview jpeg -> inference (throttled) -> json broadcast
-    global _phone_running, _PHONE_ALERT_DEQUE, _PHONE_LAST_ALERT_TS, _latest_phone_jpeg
-    _phone_running = True
-    _PHONE_ALERT_DEQUE = deque(maxlen=ALERT_FRAMES)
-    _PHONE_LAST_ALERT_TS = 0.0
+    def text(self, payload: dict) -> None:
+        self._put(json.dumps(payload))
+
+    def packet(self, kind: str, pts: int, data: bytes) -> None:
+        if not self.video:
+            return
+        if kind == "config":
+            self.need_key = True        # sent with the key frame that follows
+            return
+        if self.need_key:
+            if kind != "key":
+                return
+            if _phone_config:
+                self._put(_wire("config", 0, _phone_config))
+            self.need_key = False
+        self._put(_wire(kind, pts, data))
+
+
+def _wire(kind: str, pts: int, data: bytes) -> bytes:
+    # 1 byte kind, 8 bytes pts, then the packet as it came from the phone
+    return bytes([_PACKET_KIND[kind]]) + struct.pack(">Q", pts) + data
+
+
+def _phone_text(payload: dict) -> None:
+    for client in list(_phone_clients):
+        client.text(payload)
+
+
+def _dispatch_phone_event(kind: str, payload) -> None:
+    """Runs on the event loop, fed by phone.py's thread."""
+    global _phone_config
+    if kind == "packet":
+        pkind, pts, data = payload
+        if pkind == "config":
+            if data == _phone_config:
+                return                  # repeated, unchanged: nothing to re-sync
+            _phone_config = data
+        for client in list(_phone_clients):
+            client.packet(pkind, pts, data)
+    elif kind == "status":
+        if payload.get("state") != "streaming":
+            _phone_text({"boxes": [], "frame_w": 0, "frame_h": 0})
+        _phone_text({"status": payload})
+
+
+def _on_phone_event(kind: str, payload) -> None:
+    loop = _loop
+    if loop is not None and not loop.is_closed():
+        loop.call_soon_threadsafe(_dispatch_phone_event, kind, payload)
+
+
+phone_stream = phone.PhoneStream(_on_phone_event)
+
+
+async def _phone_detector():
+    """Detection on the phone stream: newest frame only, at the tuned rate."""
+    window = deque(maxlen=ALERT_FRAMES)
+    last_alert = 0.0
+    last_seq = -1
     _phone_zoom.reset()
+    while phone_stream.running:
+        frame, seq = phone_stream.latest_frame()
+        if frame is None or seq == last_seq:
+            await asyncio.sleep(0.03)
+            continue
+        last_seq = seq
+        started = time.time()
+        try:
+            img = await asyncio.to_thread(frame.to_ndarray, format="bgr24")
+            height, width = img.shape[:2]
+            detections = await detect(img, conf=CONF)
+            detections, zoom_info = await zoom_pass(img, detections, _phone_zoom, "phone")
+            # After the merge, in frame coordinates - a zoom result mapped back
+            # can itself be a whole-frame box.
+            detections, suppressed = demote_large(detections, img, width, height)
+        except Exception as exc:
+            print("Phone inference error:", exc, flush=True)
+            await asyncio.sleep(0.5)
+            continue
 
-    adb_cmd = ["adb", "exec-out", "screenrecord", "--output-format=h264", "--size", f"{width}x{height}", "--bit-rate", bitrate, "-"]
-    ffmpeg_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-f", "image2pipe", "-pix_fmt", "bgr24", "-vcodec", "rawvideo", "pipe:1"]
+        _phone_text({"boxes": detections, "frame_w": width, "frame_h": height,
+                     "ts": time.time(), "zoom": zoom_info, "suppressed": suppressed,
+                     "infer_ms": int((time.time() - started) * 1000)})
 
-    try:
-        adb = subprocess.Popen(adb_cmd, stdout=subprocess.PIPE)
-        ff = subprocess.Popen(ffmpeg_cmd, stdin=adb.stdout, stdout=subprocess.PIPE)
-    except Exception as e:
-        print("Error launching ADB/FFmpeg:", e); _phone_running=False; return
-
-    frame_size = width * height * 3
-    loop = asyncio.get_event_loop()
-    try:
-        while _phone_running:
-            data = await loop.run_in_executor(None, ff.stdout.read, frame_size)
-            if not data or len(data) < frame_size:
-                await asyncio.sleep(0.02); continue
+        max_conf = max((b[5] for b in detections), default=0.0)
+        window.append(max_conf)
+        if (len(window) == ALERT_FRAMES and all(c >= ALERT_CONF for c in window)
+                and time.time() - last_alert > ALERT_COOLDOWN):
+            last_alert = time.time()
             try:
-                frame = np.frombuffer(data, dtype=np.uint8).reshape((height, width, 3))
-            except Exception:
-                continue
+                snapshot = await asyncio.to_thread(evidence.save_snapshot, img, detections,
+                                                   "phone", max_conf)
+                alert_payload = {"timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                                 "max_conf": max_conf, "num_boxes": len(detections),
+                                 "boxes": detections, "frame_w": width, "frame_h": height,
+                                 "snapshot": snapshot}
+                _phone_text({"alert": True, "payload": alert_payload})
+                _maybe_email({**alert_payload, "source": "phone"}, snapshot)
+                asyncio.create_task(insert_alert({**alert_payload, "source": "phone"}))
+            except Exception as exc:
+                print("Phone alert error:", exc, flush=True)
 
-            # encode small preview in thread
-            try:
-                def enc_small(img):
-                    s = cv2.resize(img, (PREVIEW_OUT_W, PREVIEW_OUT_H), interpolation=cv2.INTER_LINEAR)
-                    _, enc = cv2.imencode('.jpg', s, [int(cv2.IMWRITE_JPEG_QUALITY), PREVIEW_JPEG_QUALITY])
-                    return enc.tobytes()
-                jpg = await asyncio.to_thread(enc_small, frame)
-                async with _latest_phone_jpeg_lock:
-                    _latest_phone_jpeg = jpg
-                    _latest_phone_event.set()
-            except Exception:
-                pass
+        wait = (1.0 / PROFILE["infer_fps"]) - (time.time() - started)
+        if wait > 0:
+            await asyncio.sleep(wait)
 
-            # throttle inference
-            now = time.time()
-            if (now - getattr(_phone_loop, "_last_infer_ts", 0.0)) < (1.0 / INFER_MAX_FPS):
-                await asyncio.sleep(0); continue
-            _phone_loop._last_infer_ts = now
-
-            # wide pass over the whole frame, then one closer look at the region
-            # most worth it. The crop comes from this full-resolution frame, so
-            # the zoom sees pixels the wide pass threw away.
-            zoom_info = None
-            suppressed = []
-            try:
-                detections = await detect(frame, imgsz=IMG_SIZE, conf=CONF)
-                detections, zoom_info = await zoom_pass(frame, detections, _phone_zoom, "phone")
-                # After the merge, in frame coordinates - a zoom result mapped
-                # back can itself be a whole-frame box.
-                detections, suppressed = demote_large(detections, frame, width, height)
-            except Exception as e:
-                print("Phone inference error:", e)
-                detections = []
-
-            # draw boxes on a copy for MJPEG
-            try:
-                if detections:
-                    fcopy = frame.copy()
-                    for (x1,y1,x2,y2,cls,conf) in detections:
-                        cv2.rectangle(fcopy, (x1,y1), (x2,y2), (0,255,0), 2)
-                        cv2.putText(fcopy, f"{cls}:{conf:.2f}", (x1+3, max(12,y1+14)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0,255,0),1)
-                    _, enc2 = cv2.imencode('.jpg', cv2.resize(fcopy, (PREVIEW_OUT_W, PREVIEW_OUT_H)), [int(cv2.IMWRITE_JPEG_QUALITY), PREVIEW_JPEG_QUALITY])
-                    async with _latest_phone_jpeg_lock:
-                        _latest_phone_jpeg = enc2.tobytes(); _latest_phone_event.set()
-            except Exception:
-                pass
-
-            # non-blocking broadcast JSON
-            try:
-                asyncio.create_task(_broadcast_json_to_phone_clients({"boxes": detections, "frame_w": width, "frame_h": height, "ts": time.time(), "zoom": zoom_info, "suppressed": suppressed}))
-            except Exception:
-                pass
-
-            # alert logic
-            try:
-                max_conf= max([b[5] for b in detections], default=0.0)
-                _PHONE_ALERT_DEQUE.append(max_conf)
-                if len(_PHONE_ALERT_DEQUE)==ALERT_FRAMES and all(c>=ALERT_CONF for c in _PHONE_ALERT_DEQUE):
-                    if time.time() - _PHONE_LAST_ALERT_TS > ALERT_COOLDOWN:
-                        _PHONE_LAST_ALERT_TS = time.time()
-                        snapshot = await asyncio.to_thread(evidence.save_snapshot, frame, detections, "phone", max_conf)
-                        alert_payload = {"timestamp":datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),"max_conf":max_conf,"num_boxes":len(detections),"boxes":detections,"frame_w":width,"frame_h":height,"snapshot":snapshot}
-                        asyncio.create_task(_broadcast_json_to_phone_clients({"alert":True,"payload":alert_payload}))
-                        _maybe_email({**alert_payload, "source": "phone"}, snapshot)
-                        # optionally save to DB
-                        try: asyncio.create_task(insert_alert({"timestamp":alert_payload["timestamp"], "max_conf":max_conf, "num_boxes":len(detections), "boxes":detections, "snapshot":snapshot, "source":"phone"}))
-                        except: pass
-            except Exception:
-                pass
-
-    finally:
-        _phone_running=False
-        try: adb.kill(); ff.kill()
-        except: pass
-        print("Phone stream stopped.")
-
-class PhoneReq(BaseModel):
-    width:int=PHONE_WIDTH; height:int=PHONE_HEIGHT; bitrate:str=PHONE_BITRATE
 
 @app.post("/start_phone_adb")
-async def start_phone_adb(req: PhoneReq):
-    global _phone_task, _phone_running
-    if _phone_running: return {"started":False,"reason":"already running"}
-    _phone_task = asyncio.create_task(_phone_loop(width=req.width, height=req.height, bitrate=req.bitrate))
-    await asyncio.sleep(0.6)
-    return {"started": _phone_running}
+async def start_phone_adb():
+    global _phone_detector_task
+    async with _phone_ctl_lock:
+        # A faster detector (a GPU) can use a faster stream.
+        phone_stream.start(max_fps=60 if PROFILE["device"] == "cuda" else 30)
+        if _phone_detector_task is None or _phone_detector_task.done():
+            _phone_detector_task = asyncio.create_task(_phone_detector())
+    return {"started": True, "status": phone_stream.status()}
+
 
 @app.post("/stop_phone_adb")
 async def stop_phone_adb():
-    global _phone_running
-    _phone_running=False
-    return {"stopped": True}
+    global _phone_detector_task
+    async with _phone_ctl_lock:
+        await asyncio.to_thread(phone_stream.stop)
+        if _phone_detector_task:
+            _phone_detector_task.cancel()
+            _phone_detector_task = None
+    return {"stopped": True, "status": phone_stream.status()}
+
+
+@app.get("/api/phone")
+async def phone_status():
+    return phone_stream.status()
+
 
 @app.websocket("/ws_phone")
 async def ws_phone(ws: WebSocket):
+    """Status, detections and alerts as JSON text; with ?video=h264, the
+    phone's video too, as binary messages (see _wire)."""
     await ws.accept()
-    _phone_clients.add(ws)
-    try:
+    client = _PhoneClient(ws, video=ws.query_params.get("video") == "h264")
+    # what a new page needs to show a picture straight away
+    client.text({"status": phone_stream.status()})
+    client.text({"profile": public_profile()})
+    if client.video:
+        for kind, pts, data in phone_stream.replay():
+            client.packet(kind, pts, data)
+    _phone_clients.add(client)
+
+    async def drain_incoming():
         while True:
-            await asyncio.sleep(0.2)
-    except:
+            await ws.receive_text()      # nothing is expected; this notices the close
+
+    reader = asyncio.create_task(drain_incoming())
+    try:
+        while not reader.done():
+            getter = asyncio.create_task(client.queue.get())
+            done, _ = await asyncio.wait({getter, reader}, return_when=asyncio.FIRST_COMPLETED)
+            if getter not in done:
+                getter.cancel()
+                break
+            item = getter.result()
+            if isinstance(item, bytes):
+                await ws.send_bytes(item)
+            else:
+                await ws.send_text(item)
+    except Exception:
         pass
     finally:
-        _phone_clients.discard(ws)
+        _phone_clients.discard(client)
+        reader.cancel()
         try: await ws.close()
-        except: pass
+        except Exception: pass
+
+
+def _frame_jpeg(frame) -> bytes:
+    w, h = frame.width, frame.height
+    scale = min(1.0, PHONE_PREVIEW_MAX_SIDE / max(w, h))
+    # scale while converting, in one swscale pass
+    img = frame.reformat(width=int(w * scale) // 2 * 2, height=int(h * scale) // 2 * 2,
+                         format="bgr24").to_ndarray()
+    _, enc = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), PHONE_PREVIEW_QUALITY])
+    return enc.tobytes()
+
 
 @app.get("/phone_preview")
 async def phone_preview():
+    """JPEG fallback for browsers without WebCodecs. Encodes only while someone
+    is watching, and only frames that are new."""
     boundary = b"--frame"
     async def gen():
-        global _latest_phone_jpeg, _latest_phone_event
+        last_seq = -1
         while True:
-            try:
-                await asyncio.wait_for(_latest_phone_event.wait(), timeout=1.0)
-            except asyncio.TimeoutError:
+            frame, seq = phone_stream.latest_frame()
+            if frame is None or seq == last_seq:
+                await asyncio.sleep(0.02)
                 continue
-            async with _latest_phone_jpeg_lock:
-                jpg = _latest_phone_jpeg
-                _latest_phone_event.clear()
-            if jpg:
-                yield (boundary + b"\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
-            await asyncio.sleep(1.0 / PREVIEW_MAX_FPS)
+            last_seq = seq
+            started = time.time()
+            jpg = await asyncio.to_thread(_frame_jpeg, frame)
+            yield boundary + b"\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+            wait = (1.0 / PHONE_PREVIEW_FPS) - (time.time() - started)
+            if wait > 0:
+                await asyncio.sleep(wait)
     return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 # ----------------- Webcam WS (browser sends JPEG frames) -----------------
@@ -641,15 +777,22 @@ async def inference_worker_ws(model, frame_queue: asyncio.Queue, result_queue: a
         conf_low=ZOOM_CONF_LOW, conf_high=ZOOM_CONF_HIGH,
         grid=SWEEP_GRID, overlap=SWEEP_OVERLAP, patrol=SWEEP_ENABLED,
     )
+    last_cycle = 0.0
     while True:
+        # Hold to the tuned rate. The page is told to send at this rate anyway,
+        # but a page set to send faster must not push the CPU past its budget.
+        wait = (1.0 / PROFILE["infer_fps"]) - (time.time() - last_cycle)
+        if wait > 0:
+            await asyncio.sleep(wait)
         frame = await frame_queue.get()
         # drain to latest
         while not frame_queue.empty():
             try: frame = frame_queue.get_nowait()
             except asyncio.QueueEmpty: break
+        last_cycle = time.time()
 
         try:
-            detections = await detect(frame, imgsz=IMG_SIZE, conf=CONF)
+            detections = await detect(frame, conf=CONF)
             detections, zoom_info = await zoom_pass(frame, detections, planner, "webcam")
             # After the merge, in frame coordinates - a zoom result mapped back
             # can itself be a whole-frame box.
@@ -669,6 +812,13 @@ async def ws_webcam(ws: WebSocket):
     Accepts text config messages like {"type":"config","alert_conf":0.6} (optional).
     """
     await ws.accept()
+    # Tell the page what rate and camera resolution suit the loaded model, and
+    # tell it again whenever the model is switched while it is connected.
+    sent_version = PROFILE_VERSION
+    try:
+        await ws.send_text(json.dumps({"profile": public_profile()}))
+    except Exception:
+        pass
     frame_queue = asyncio.Queue(maxsize=2)
     result_queue = asyncio.Queue(maxsize=2)
     worker = asyncio.create_task(inference_worker_ws(model, frame_queue, result_queue))
@@ -707,6 +857,10 @@ async def ws_webcam(ws: WebSocket):
                     res = result_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     res = None
+
+                if sent_version != PROFILE_VERSION:
+                    sent_version = PROFILE_VERSION
+                    await ws.send_text(json.dumps({"profile": public_profile()}))
 
                 if res is not None:
                     boxes = res.get("boxes", [])
@@ -889,7 +1043,7 @@ class ModelRequest(BaseModel):
 
 @app.get("/api/model")
 async def model_get():
-    return {"current": MODEL_NAME, "models": available_models()}
+    return {"current": MODEL_NAME, "models": available_models(), "profile": public_profile()}
 
 
 @app.post("/api/model")
@@ -898,7 +1052,7 @@ async def model_set(request: Request, body: ModelRequest):
     # otherwise swap the detector out from under you.
     _require_local(request)
     await switch_model(body.file)
-    return {"current": MODEL_NAME, "models": available_models()}
+    return {"current": MODEL_NAME, "models": available_models(), "profile": public_profile()}
 
 
 class NotifySettings(BaseModel):

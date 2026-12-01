@@ -51,16 +51,20 @@ uvicorn server:app --host 0.0.0.0 --port 8000 --workers 1
 
 ### Phone streaming (optional)
 
-Phone mode streams your phone's screen over USB and needs two extra tools:
+Phone mode mirrors your phone's screen over a USB cable and runs detection on
+it. It uses [scrcpy](https://github.com/Genymobile/scrcpy)'s server, so it is
+smooth (30 fps, 60 with a GPU), has no time limit, and follows the phone when
+you rotate it. The launcher downloads what it needs (the scrcpy server and
+adb) on first run; an existing scrcpy or adb install is used as-is.
 
-```
-winget install "FFmpeg (Essentials Build)"
-winget install --id Google.PlatformTools
-```
+1. On the phone, turn on **Developer options** (tap *Build number* seven
+   times in *Settings → About phone*), then **USB debugging**.
+2. Plug it in, open **Phone Stream**, press **Start**, and tap **Allow** on
+   the phone's *"Allow USB debugging?"* prompt.
 
-(ADB platform-tools can also be downloaded from
-<https://developer.android.com/tools/releases/platform-tools>.) Then connect
-your phone over USB with USB debugging turned on. Webcam mode needs none of this.
+Unplug it and plug it back in and the stream resumes by itself. While it
+runs, the phone's screen is kept awake; that is undone when you press Stop.
+Webcam mode needs none of this.
 
 ## If something goes wrong
 

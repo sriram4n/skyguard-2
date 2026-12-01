@@ -20,3 +20,6 @@ notify.json
 
 # which detection model is selected (written by the settings menu)
 model.json
+
+# phone stream tools (scrcpy server, adb) downloaded by the launcher
+tools/

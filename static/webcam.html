@@ -416,17 +416,9 @@
               min="1"
               max="24"
               style="width: 60px"
+              title="Set automatically for the loaded model; you can still change it"
           /></label>
-          <label
-            >Infer FPS:
-            <input
-              id="inferFps"
-              type="number"
-              value="6"
-              min="1"
-              max="12"
-              style="width: 60px"
-          /></label>
+          <span class="small" id="profileInfo" title="Chosen automatically for this model and computer">Auto: …</span>
           <button id="wsBtn" class="glass-btn" type="button">Connect WS</button>
           <span class="small" id="status">Idle</span>
         </div>
@@ -489,7 +481,7 @@
         stopBtn = document.getElementById("stopBtn"),
         wsBtn = document.getElementById("wsBtn");
       const sendFps = document.getElementById("sendFps"),
-        inferFps = document.getElementById("inferFps");
+        profileInfo = document.getElementById("profileInfo");
       const status = document.getElementById("status"),
         logEl = document.getElementById("log");
       const videoEl = document.getElementById("cam"),
@@ -501,6 +493,42 @@
         sendInterval = null,
         captureCanvas = null,
         captureCtx = null;
+
+      // How the server wants to be fed for the loaded model: frame rate and
+      // camera resolution. Picked by the server's benchmark (tuning.py), and
+      // pushed again over the socket whenever the model is switched.
+      let profile = { send_fps: 3, capture_w: 1280, capture_h: 720 };
+
+      function applyProfile(p, announce) {
+        const resChanged =
+          p.capture_w !== profile.capture_w || p.capture_h !== profile.capture_h;
+        profile = p;
+        sendFps.value = p.send_fps;
+        const where = p.device === "cuda" ? "GPU" : "CPU";
+        profileInfo.innerText =
+          `Auto: ${p.label} · ${p.imgsz}px · ${p.infer_fps} fps · ${where}`;
+        profileInfo.title = p.gpu_note ||
+          `Zoom pass ${p.zoom_imgsz}px, camera ${p.capture_w}x${p.capture_h}. ` +
+          "Chosen automatically for this model and computer.";
+        if (announce) {
+          L(`Model ${p.label}: ${p.imgsz}px, ${p.infer_fps} fps, ` +
+            `camera ${p.capture_w}x${p.capture_h} (${where})`);
+          if (p.gpu_note) L(p.gpu_note);
+        }
+        // a larger model swap can change the camera resolution we want
+        if (resChanged && stream) {
+          const track = stream.getVideoTracks()[0];
+          if (track) track.applyConstraints({
+            width: { ideal: p.capture_w }, height: { ideal: p.capture_h },
+          }).catch((e) => L("Camera kept its resolution: " + e));
+        }
+        if (sendInterval) startSending();
+      }
+
+      fetch("/api/model")
+        .then((r) => r.json())
+        .then((d) => d.profile && applyProfile(d.profile, false))
+        .catch(() => {});
 
       function L(m) {
         // create entry container
@@ -694,7 +722,11 @@
         startBtn.disabled = true;
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { width: 1280, height: 720, frameRate: 24 },
+            video: {
+              width: { ideal: profile.capture_w },
+              height: { ideal: profile.capture_h },
+              frameRate: 24,
+            },
             audio: false,
           });
           videoEl.srcObject = stream;
@@ -753,13 +785,19 @@
         ws.onmessage = (evt) => {
           try {
             const p = JSON.parse(evt.data);
+            if (p.profile) {
+              applyProfile(p.profile, true);
+              return;
+            }
             if (p.alert) {
               L("ALERT:" + JSON.stringify(p.payload));
               drawBoxes(p.payload.boxes, p.payload.frame_w, p.payload.frame_h);
               showAlert(true);
               return;
             }
-            if (p.boxes !== undefined) {
+            // Only real results carry a timestamp. The "no result yet" replies
+            // used to clear the boxes between results, so they flickered.
+            if (p.boxes !== undefined && p.ts !== undefined) {
               drawBoxes(p.boxes, p.frame_w || 640, p.frame_h || 360);
               // No client-side alerting. This used to fire showAlert() on any
               // single frame over 0.7 - no debounce, no cooldown, no snapshot,
@@ -781,7 +819,6 @@
           const cfg = {
             type: "config",
             alert_conf: 0.65,   // must match ALERT_CONF in server.py
-            infer_fps: parseFloat(inferFps.value) || 6,
           };
           try {
             ws.send(JSON.stringify(cfg));
@@ -792,9 +829,6 @@
         }
       }
 
-      inferFps.onchange = () => {
-        sendConfig();
-      };
       sendFps.onchange = () => {
         if (sendInterval) {
           clearInterval(sendInterval);
@@ -817,6 +851,11 @@
         if (sendInterval) clearInterval(sendInterval);
         sendInterval = setInterval(() => {
           try {
+            // follow the camera if it changed resolution after a model switch
+            if (videoEl.videoWidth && captureCanvas.width !== videoEl.videoWidth) {
+              captureCanvas.width = videoEl.videoWidth;
+              captureCanvas.height = videoEl.videoHeight;
+            }
             captureCtx.drawImage(
               videoEl,
               0,

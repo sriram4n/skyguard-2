@@ -172,7 +172,7 @@
   .model.active .dot { background: #7CFC00; border-color: #7CFC00; }
   .panel .model[disabled] { opacity: .5; cursor: wait; transform: none; }
 
-  #modelMsg { font-size: 12px; color: #aaa; min-height: 15px; }
+  #modelMsg { font-size: 12px; color: #aaa; min-height: 15px; white-space: pre-line; }
   #modelMsg.err { color: #ffbcbc; }
 
   /* responsive tweak: move brand box slightly for very small screens */
@@ -230,6 +230,14 @@ gear.onclick = (e) => { e.stopPropagation(); setOpen(!settingsEl.classList.conta
 document.addEventListener("click", (e) => { if (!settingsEl.contains(e.target)) setOpen(false); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") setOpen(false); });
 
+// e.g. "640px · 6 fps · CPU" - what the server's benchmark picked for this model
+function describe(p) {
+  if (!p) return "";
+  return "Auto-tuned: " + p.imgsz + "px · " + p.infer_fps + " fps · " +
+         (p.device === "cuda" ? "GPU" : "CPU") + (p.gpu_note ? "
+" + p.gpu_note : "");
+}
+
 function say(text, err) {
   modelMsg.textContent = text || "";
   modelMsg.className = err ? "err" : "";
@@ -264,6 +272,7 @@ async function loadModels() {
     const res = await fetch("/api/model");
     state = await res.json();
     renderModels(false);
+    say(describe(state.profile));
   } catch (e) {
     say("Could not load models: " + e.message, true);
   }
@@ -272,7 +281,7 @@ async function loadModels() {
 async function pick(m) {
   if (m.file === state.current) return;
   renderModels(true);
-  say("Loading " + m.label + "…");
+  say("Loading and benchmarking " + m.label + "…");
   try {
     const res = await fetch("/api/model", {
       method: "POST",
@@ -282,7 +291,8 @@ async function pick(m) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || res.statusText);
     state = data;
-    say("Now detecting with " + m.label + ".");
+    say("Now detecting with " + m.label + ".
+" + describe(state.profile));
   } catch (e) {
     say(e.message, true);
   }
