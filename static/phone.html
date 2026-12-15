@@ -121,36 +121,54 @@ h2 { margin:0; text-align:center; font-size:18px; z-index:1; text-shadow:0 0 8px
   box-shadow: 0 6px 30px rgba(0,0,0,0.6);
   z-index: 20;
 }
-#preview { width:100%; height:100%; object-fit:cover; display:block; background:#000; user-select:none; -webkit-user-drag:none; }
-canvas { position:absolute; left:0; top:0; pointer-events:none; }
+/* The video and its boxes are drawn on one canvas, so they can never drift
+   apart. "contain" keeps the phone's shape: a portrait phone gets side bars
+   instead of being stretched or cropped. */
+#screen { width:100%; height:100%; object-fit:contain; display:block; background:#000; }
+/* boxes live on their own layer - same pixel size and fit as the video - so
+   they can move smoothly between video frames, even on a still screen */
+#boxes { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; pointer-events:none; }
+#mjpeg { display:none; }
+#idleMsg { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; text-align:center; padding:30px; box-sizing:border-box; color:#9aa7b4; font-size:15px; line-height:1.5; pointer-events:none; }
 
 /* viewer tiny status / error */
+.small { color:var(--text-muted); font-size:13px; }
+#phoneStatus.live { color:#a8f0a0; }
+#phoneStatus.warn { color:#ffd98a; }
+#phoneStatus.bad { color:#ffbcbc; }
 #phoneStatus { position:absolute; left:12px; bottom:12px; z-index:80; background:rgba(0,0,0,0.45); padding:6px 10px; border-radius:8px; color:#cfe3fb; font-weight:700; font-size:13px; backdrop-filter:blur(6px); }
 #phoneError { position:absolute; right:12px; bottom:12px; z-index:80; background: rgba(198,40,40,0.95); color:#fff; padding:6px 10px; border-radius:8px; font-weight:700; display:none; }
 
-/* ALERT (center) */
+/* ALERT - shown above the video, never on top of it: a banner in the page
+   header while the video's own frame glows red. */
 #alertBox {
   position: fixed;
-  top: 50%;
+  top: 10px;
   left: 50%;
-  transform: translate(-50%,-50%);
-  background: rgba(198,40,40,0.9);
+  transform: translateX(-50%);
+  background: rgba(198, 40, 40, 0.95);
   color: #fff;
-  padding: 24px 48px;
-  font-size: 26px;
+  padding: 8px 22px;
+  font-size: 16px;
   font-weight: 800;
-  border-radius: 16px;
+  letter-spacing: 1px;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
   display: none;
-  box-shadow: 0 0 40px rgba(0,0,0,0.6);
   z-index: 9999;
-  animation: flash 0.3s alternate infinite;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  text-align:center;
-  letter-spacing:1px;
-  border:1px solid rgba(255,255,255,0.1);
+  animation: alertPulse 0.6s ease-in-out infinite alternate;
 }
-@keyframes flash{ from{ opacity:0.6; transform: translate(-50%,-50%) scale(1); } to{ opacity:1; transform: translate(-50%,-50%) scale(1.05);} }
+@keyframes alertPulse {
+  from { box-shadow: 0 0 8px rgba(255, 59, 59, 0.35); }
+  to   { box-shadow: 0 0 26px rgba(255, 59, 59, 0.9); }
+}
+#viewer { transition: border-color .2s, box-shadow .2s; }
+#viewer.alerting {
+  border-color: #ff3b3b;
+  box-shadow: 0 0 0 2px #ff3b3b, 0 0 36px rgba(255, 59, 59, 0.55);
+}
+
 
 /* ---------- DRAWER / LOGS ---------- */
 .hamburger { position: fixed; top:12px; left:12px; z-index:60; display:flex; align-items:center; gap:8px; }
@@ -192,17 +210,16 @@ canvas { position:absolute; left:0; top:0; pointer-events:none; }
 
 <!-- hamburger / logs -->
 <button id="hamburger" class="hamburger glass-btn" type="button" aria-label="Open logs">☰ Logs</button>
+<a href="/logs" target="_blank" class="hamburger glass-btn" style="left:auto;right:12px" title="Saved detection snapshots, across sessions">📷 History</a>
+<a href="/settings" target="_blank" class="hamburger glass-btn" style="left:auto;right:112px" title="Email alert settings">📧 Alerts</a>
 
 <!-- topbar -->
 <div class="topbar" role="banner">
   <div style="display:flex;flex-direction:column;align-items:center;gap:6px;">
     <h2>Phone Stream — SkyGuard</h2>
     <div class="controls">
-      <button id="startPhone" class="glass-btn large" type="button">Start Phone Stream</button>
-      <button id="stopPhone" class="glass-btn" type="button" disabled>Stop</button>
-      <button id="connectWs" class="glass-btn" type="button">Connect WS</button>
-      <button id="disconnectWs" class="glass-btn" type="button" disabled>Disconnect WS</button>
-      <span id="status" class="small" style="color:var(--text-muted)">Idle</span>
+      <button id="toggle" class="glass-btn large" type="button">Start Phone Stream</button>
+      <span id="status" class="small">Connecting to SkyGuard…</span>
     </div>
   </div>
 </div>
@@ -213,10 +230,11 @@ canvas { position:absolute; left:0; top:0; pointer-events:none; }
 <!-- main viewer -->
 <div id="main">
   <div id="viewer">
-    <img id="preview" src="/phone_preview" alt="phone preview">
-    <canvas id="overlay"></canvas>
-    <div id="phoneStatus">Connecting…</div>
-    <div id="phoneError">No stream</div>
+    <canvas id="screen"></canvas>
+    <canvas id="boxes"></canvas>
+    <img id="mjpeg" alt="">
+    <div id="idleMsg">Plug your phone in with a USB cable, turn on USB debugging,<br>then press Start.</div>
+    <div id="phoneStatus">Idle</div>
   </div>
 </div>
 
@@ -227,30 +245,19 @@ canvas { position:absolute; left:0; top:0; pointer-events:none; }
   <div id="drawerFooter">Logs appear here — click any entry to expand details.</div>
 </aside>
 
+<script src="/static/boxes.js"></script>
 <script>
-/* UI elements */
-const hamburger = document.getElementById('hamburger');
-const drawer = document.getElementById('drawer');
-const drawerClose = document.getElementById('drawerClose');
-const preview = document.getElementById('preview');
-const overlay = document.getElementById('overlay');
-const ctx = overlay.getContext('2d');
-const alertBox = document.getElementById('alertBox');
-const startBtn = document.getElementById('startPhone');
-const stopBtn = document.getElementById('stopPhone');
-const connectBtn = document.getElementById('connectWs');
-const disconnectBtn = document.getElementById('disconnectWs');
-const statusEl = document.getElementById('status');
-const phoneStatus = document.getElementById('phoneStatus');
-const phoneError = document.getElementById('phoneError');
-const logEl = document.getElementById('log');
+const $ = (id) => document.getElementById(id);
+const hamburger = $('hamburger'), drawer = $('drawer'), drawerClose = $('drawerClose');
+const screen = $('screen'), sctx = screen.getContext('2d');
+const mjpeg = $('mjpeg'), idleMsg = $('idleMsg');
+const alertBox = $('alertBox'), toggleBtn = $('toggle');
+const statusEl = $('status'), phoneStatus = $('phoneStatus'), logEl = $('log');
 
-let ws = null, lastPreviewObjectUrl = null, sendInterval = null, captureCanvas = null, captureCtx = null;
-
-/* Drawer handlers */
-function openDrawer(){ drawer.classList.add('open'); drawer.setAttribute('aria-hidden','false'); hamburger.style.opacity='0.9'; }
-function closeDrawer(){ drawer.classList.remove('open'); drawer.setAttribute('aria-hidden','true'); hamburger.style.opacity='1'; }
-hamburger.addEventListener('click', ()=> { drawer.classList.toggle('open'); drawer.setAttribute('aria-hidden', String(!drawer.classList.contains('open'))); });
+/* Drawer */
+function openDrawer(){ drawer.classList.add('open'); drawer.setAttribute('aria-hidden','false'); }
+function closeDrawer(){ drawer.classList.remove('open'); drawer.setAttribute('aria-hidden','true'); }
+hamburger.addEventListener('click', () => drawer.classList.contains('open') ? closeDrawer() : openDrawer());
 drawerClose.addEventListener('click', closeDrawer);
 
 /* Pretty logger (ALERT-aware) */
@@ -259,189 +266,233 @@ function L(m){
   if(typeof m === 'string' && m.startsWith('ALERT:')){
     let payload=null;
     try{ payload = JSON.parse(m.slice(6)); }catch(e){ payload = { raw: m.slice(6) }; }
-
     const meta = document.createElement('div'); meta.className='log-meta';
     const ts = document.createElement('span'); const dt = payload.timestamp ? new Date(payload.timestamp) : new Date();
     ts.innerText = dt.toLocaleString(); meta.appendChild(ts);
     const badge = document.createElement('span'); badge.className='badge alert'; badge.innerText='ALERT'; meta.appendChild(badge);
     if(payload.max_conf !== undefined){
       const conf = document.createElement('span'); conf.className='conf'; conf.innerText = (payload.max_conf*100).toFixed(1) + '%';
-      if(payload.max_conf >= 0.85) conf.style.background = '#7CFC00';
-      else if(payload.max_conf >= 0.7) conf.style.background = '#FFD54F';
-      else conf.style.background = '#FF8A65';
+      conf.style.background = payload.max_conf >= 0.85 ? '#7CFC00' : payload.max_conf >= 0.7 ? '#FFD54F' : '#FF8A65';
       meta.appendChild(conf);
     }
     if(payload.num_boxes !== undefined){
       const nb = document.createElement('span'); nb.className='badge info'; nb.innerText = `${payload.num_boxes} box${payload.num_boxes===1?'':'es'}`; meta.appendChild(nb);
     }
-
-    const title = document.createElement('div'); title.style.fontWeight='700'; title.style.marginBottom='6px'; title.innerText = payload.message || 'Detection received';
+    const title = document.createElement('div'); title.style.fontWeight='700'; title.style.marginBottom='6px'; title.innerText = 'Drone detected';
     entry.appendChild(meta); entry.appendChild(title);
-
-    if(Array.isArray(payload.boxes) && payload.boxes.length){
-      const boxList = document.createElement('div'); boxList.className='box-list';
-      payload.boxes.forEach((b, idx) => {
-        const [x1,y1,x2,y2,cls,conf] = b;
-        const boxItem = document.createElement('div'); boxItem.className='box-item';
-        const idxSpan = document.createElement('div'); idxSpan.innerText = `#${idx+1}`; idxSpan.style.minWidth='28px'; idxSpan.style.fontWeight='700'; idxSpan.style.color='#9ec4ff';
-        const coords = document.createElement('div'); coords.className='box-coords'; coords.innerText = `x1:${x1} y1:${y1} x2:${x2} y2:${y2}`;
-        const clsSpan = document.createElement('div'); clsSpan.innerText = `class:${cls}`; clsSpan.style.opacity='0.95';
-        const confSpan = document.createElement('div'); confSpan.innerText = (conf*100).toFixed(1) + '%'; confSpan.style.marginLeft='auto'; confSpan.style.fontWeight='800';
-        confSpan.style.padding='4px 8px'; confSpan.style.borderRadius='8px'; confSpan.style.color='#071428';
-        confSpan.style.background = conf >= 0.7 ? '#ffd54f' : '#ff8a65';
-        boxItem.appendChild(idxSpan); boxItem.appendChild(coords); boxItem.appendChild(clsSpan); boxItem.appendChild(confSpan);
-        boxList.appendChild(boxItem);
-      });
-      entry.appendChild(boxList);
+    if(payload.snapshot){
+      const a = document.createElement('a'); a.href = '/logs/img/' + payload.snapshot; a.target = '_blank';
+      a.innerText = 'View snapshot'; a.style.color = '#9ec4ff'; a.style.fontSize = '12px';
+      entry.appendChild(a);
     }
-
     const raw = document.createElement('div'); raw.className='raw-json'; raw.innerText = JSON.stringify(payload, null, 2);
     const toggle = document.createElement('div'); toggle.className='json-toggle'; toggle.innerText='Show raw JSON';
-    toggle.onclick = () => { if(raw.style.display === 'block'){ raw.style.display='none'; toggle.innerText='Show raw JSON'; } else { raw.style.display='block'; toggle.innerText='Hide raw JSON'; } };
+    toggle.onclick = () => { const open = raw.style.display === 'block'; raw.style.display = open ? 'none' : 'block'; toggle.innerText = open ? 'Show raw JSON' : 'Hide raw JSON'; };
     entry.appendChild(toggle); entry.appendChild(raw);
-    entry.addEventListener('click', ()=>{ entry.style.transform='scale(1.01)'; setTimeout(()=>entry.style.transform='',220); });
     logEl.prepend(entry);
     return;
   }
-
-  // simple logs
   const meta = document.createElement('div'); meta.className='log-meta';
-  const t = document.createElement('span'); t.innerText = new Date().toLocaleTimeString(); t.style.color='var(--text-muted)'; meta.appendChild(t);
+  const t = document.createElement('span'); t.innerText = new Date().toLocaleTimeString(); meta.appendChild(t);
   const txt = document.createElement('div'); txt.innerText = typeof m === 'string' ? m : JSON.stringify(m);
   entry.appendChild(meta); entry.appendChild(txt); logEl.prepend(entry);
 }
 
-/* overlay helpers */
-function clearOverlay(){ ctx.clearRect(0,0,overlay.width,overlay.height); }
-function setupOverlay(){ overlay.width = preview.clientWidth; overlay.height = preview.clientHeight; clearOverlay(); }
-window.addEventListener('resize', setupOverlay);
-preview.addEventListener('load', setupOverlay);
-
-/* alert with beep + optional drawer open */
-function showAlert(openDrawerOnAlert=false){
-  alertBox.classList.add('show');
-  setTimeout(()=> alertBox.classList.remove('show'), 2000);
-  if(openDrawerOnAlert) openDrawer();
+let alertTimer = 0;
+function showAlert(){
+  alertBox.style.display = 'block';
+  $('viewer').classList.add('alerting');
+  clearTimeout(alertTimer);          // a second alert extends the first, no flicker
+  alertTimer = setTimeout(() => { alertBox.style.display = 'none'; $('viewer').classList.remove('alerting'); }, 2500);
   try{
     const actx = new (window.AudioContext || window.webkitAudioContext)();
-    const o = actx.createOscillator(); const g = actx.createGain();
+    const o = actx.createOscillator(), g = actx.createGain();
     o.connect(g); g.connect(actx.destination);
     o.frequency.value = 880; g.gain.value = 0.12; o.type = 'sine';
-    o.start(); setTimeout(()=>{ o.stop(); actx.close().catch(()=>{}); }, 260);
+    o.start(); setTimeout(() => { o.stop(); actx.close().catch(()=>{}); }, 260);
   }catch(e){}
 }
 
-/* phone control endpoints */
-startBtn.onclick = async () => {
-  statusEl.innerText = 'Starting...';
-  phoneStatus.innerText = 'Starting phone...';
-  try{
-    const res = await fetch('/start_phone_adb', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ width:1280, height:720, bitrate:'6000000' })
-    });
-    const j = await res.json();
-    if(j.started){
-      L('Phone started');
-      statusEl.innerText = 'Phone stream started';
-      phoneStatus.innerText = 'Streaming';
-      startBtn.disabled = true; stopBtn.disabled = false;
-      preview.src = '/phone_preview?ts=' + Date.now();
-      setupOverlay();
-    } else {
-      L('Start failed: ' + (j.reason || JSON.stringify(j)));
-      statusEl.innerText = 'Failed'; phoneStatus.innerText = 'Failed';
-    }
-  }catch(e){
-    L('Start phone error: ' + e);
-    statusEl.innerText = 'Error'; phoneStatus.innerText = 'Error';
-  }
-};
-
-stopBtn.onclick = async () => {
-  try{
-    const res = await fetch('/stop_phone_adb', { method:'POST' });
-    const j = await res.json();
-    L('Stopped phone: ' + JSON.stringify(j));
-    statusEl.innerText = 'Stopped'; phoneStatus.innerText = 'Stopped';
-  }catch(e){
-    L('Error stopping phone: ' + e); phoneStatus.innerText = 'Error';
-  } finally {
-    startBtn.disabled = false; stopBtn.disabled = true;
-  }
-};
-
-/* websocket for detection payloads */
-connectBtn.onclick = () => {
-  if(ws && ws.readyState === WebSocket.OPEN) return;
-  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-  // location.host keeps whatever port the page was served on, so the launcher
-  // is free to fall back to 8001+ when 8000 is already taken.
-  const url = `${scheme}://${location.host}/ws_phone`;
-  try{
-    ws = new WebSocket(url);
-    ws.onopen = () => { L('WS connected'); connectBtn.disabled = true; disconnectBtn.disabled = false; statusEl.innerText='WS Connected'; phoneStatus.innerText='Connected'; };
-    ws.onmessage = (evt) => {
-      try{
-        const p = JSON.parse(evt.data);
-        if(p.alert){
-          L('ALERT:' + JSON.stringify(p.payload));
-          drawBoxes(p.payload.boxes || []);
-          showAlert(true);
-          return;
-        }
-        if(p.boxes){
-          drawBoxes(p.boxes);
-          const high = Array.isArray(p.boxes) && p.boxes.some(b=>b[5] >= 0.7);
-          if(high){
-            L('ALERT:'+JSON.stringify({ timestamp:new Date().toISOString(), max_conf: Math.max(...p.boxes.map(b=>b[5])), num_boxes:p.boxes.length, boxes:p.boxes }));
-            showAlert(true);
-          }
-        }
-      }catch(e){ console.warn('ws message parse', e); }
-    };
-    ws.onclose = () => { L('WS closed'); connectBtn.disabled = false; disconnectBtn.disabled = true; statusEl.innerText='WS Disconnected'; phoneStatus.innerText='Disconnected'; };
-    ws.onerror = () => { L('WS error'); phoneError.style.display='block'; setTimeout(()=>phoneError.style.display='none', 2000); };
-  }catch(e){
-    L('WS init failed: ' + e);
-    phoneError.style.display='block'; setTimeout(()=>phoneError.style.display='none',2000);
-  }
-};
-disconnectBtn.onclick = () => { if(ws) ws.close(); };
-
-/* draw boxes on overlay (server sends coordinates in source 1280x720) */
-function drawBoxes(boxes){
-  clearOverlay();
-  if(!boxes || boxes.length === 0) return;
-  const srcW = 1280, srcH = 720;
-  const sx = overlay.width / srcW, sy = overlay.height / srcH;
-  ctx.strokeStyle = 'lime';
-  ctx.lineWidth = Math.max(2, Math.round(Math.min(overlay.width, overlay.height) / 320));
-  ctx.font = `${Math.max(12, Math.round(overlay.width/60))}px Arial`;
-  ctx.fillStyle = 'lime';
-  boxes.forEach(b => {
-    const [x1,y1,x2,y2,cls,conf] = b;
-    ctx.strokeRect(x1*sx, y1*sy, (x2-x1)*sx, (y2-y1)*sy);
-    ctx.fillText(`${cls}:${conf.toFixed(2)}`, x1*sx + 4, Math.max(14, y1*sy + 14));
-  });
+/* ---------------- boxes ----------------
+   Detection runs a few times a second; the video at the phone's rate. The box
+   layer (boxes.js) glides each drone's box between results and fades boxes in
+   and out, so they neither jump nor blink. */
+const boxes = new BoxLayer($('boxes'));
+function paint(source, w, h){
+  if(screen.width !== w || screen.height !== h){ screen.width = w; screen.height = h; }
+  boxes.resize(w, h);
+  sctx.drawImage(source, 0, 0, w, h);
+  idleMsg.style.display = 'none';
+}
+function blank(){
+  sctx.clearRect(0, 0, screen.width, screen.height);
+  boxes.clear();
+  idleMsg.style.display = 'flex';
 }
 
-/* ensure overlay sized to preview */
-setupOverlay();
+/* ---------------- video: WebCodecs (preferred) ----------------
+   The server forwards the phone's own H.264. Decoding it here is smooth and
+   costs the server nothing. Binary messages: 1 byte kind (0 config, 1 key,
+   2 delta), 8 bytes timestamp, then the packet. */
+let useWebCodecs = 'VideoDecoder' in window;
+let decoder = null, config = null, configured = false, waitingForKey = true, decodeErrors = 0;
 
-/* small helper: don't aggressively reload preview; server should be pushing /phone_preview (MJPEG) */
-setInterval(()=>{
-  if(!document.hidden && preview.complete && preview.naturalWidth > 0){
-    // preview is alive — keep status
-    phoneStatus.innerText = phoneStatus.innerText === 'Starting phone...' ? 'Streaming' : phoneStatus.innerText;
-  } else {
-    // not loaded
-    // don't spam reload; show an error badge briefly
+function avcCodec(annexb){
+  // codec string from the SPS: avc1.PPCCLL (profile, constraints, level)
+  for(let i = 0; i + 4 < annexb.length; i++){
+    if(annexb[i] === 0 && annexb[i+1] === 0 && annexb[i+2] === 1 && (annexb[i+3] & 0x1f) === 7){
+      const h = (b) => b.toString(16).padStart(2, '0');
+      return 'avc1.' + h(annexb[i+4]) + h(annexb[i+5]) + h(annexb[i+6]);
+    }
   }
-}, 3000);
+  return 'avc1.42e01f';
+}
+function newDecoder(){
+  if(decoder && decoder.state !== 'closed'){ try{ decoder.close(); }catch(e){} }
+  decoder = new VideoDecoder({
+    output: (frame) => { decodeErrors = 0; paint(frame, frame.displayWidth, frame.displayHeight); frame.close(); },
+    error: (e) => {
+      console.warn('decoder', e);
+      configured = false; waitingForKey = true;
+      // A phone whose video this browser can't decode: fall back rather than
+      // retrying forever.
+      if(++decodeErrors >= 3) fallBackToJpeg('The browser could not decode the phone video (' + e.message + '); using the JPEG preview.');
+    },
+  });
+  configured = false; waitingForKey = true;
+}
+function onPacket(buf){
+  const kind = new DataView(buf).getUint8(0);
+  const ts = Number(new DataView(buf).getBigUint64(1));
+  const data = new Uint8Array(buf, 9);
+  if(kind === 0){                 // new stream or rotation: reconfigure before the next key frame
+    // Some encoders repeat an unchanged config before every key frame;
+    // restarting the decoder for those would stutter every two seconds.
+    if(config && configured && sameBytes(config, data)) return;
+    config = data.slice();
+    configured = false; waitingForKey = true;
+    return;
+  }
+  if(!decoder || decoder.state === 'closed') newDecoder();
+  if(kind === 1){
+    if(!configured && config){
+      try{
+        decoder.configure({ codec: avcCodec(config), optimizeForLatency: true });
+        configured = true;
+      }catch(e){ fallBackToJpeg('The browser rejected the phone video format; using the JPEG preview.'); return; }
+    }
+    if(!configured) return;
+    // the decoder needs the SPS/PPS in front of the first key frame
+    const chunkData = waitingForKey && config ? concat(config, data) : data;
+    waitingForKey = false;
+    decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: ts, data: chunkData }));
+  } else if(!waitingForKey && configured){
+    // Never let decoding fall behind live: if it backs up, skip to the next key frame.
+    if(decoder.decodeQueueSize > 8){ waitingForKey = true; return; }
+    decoder.decode(new EncodedVideoChunk({ type: 'delta', timestamp: ts, data }));
+  }
+}
+function sameBytes(a, b){ if(a.length !== b.length) return false; for(let i = 0; i < a.length; i++) if(a[i] !== b[i]) return false; return true; }
+function concat(a, b){ const out = new Uint8Array(a.length + b.length); out.set(a, 0); out.set(b, a.length); return out; }
 
-/* expose debug helpers */
-window._phoneViewer = { L, openDrawer, closeDrawer, connectWS: () => connectBtn.click(), disconnectWS: () => disconnectBtn.click() };
+/* ---------------- video: JPEG fallback ---------------- */
+let mjpegOn = false;
+function startMjpeg(){
+  if(mjpegOn) return;
+  mjpegOn = true;
+  mjpeg.src = '/phone_preview?ts=' + Date.now();
+  (function loop(){
+    if(!mjpegOn) return;
+    if(mjpeg.complete && mjpeg.naturalWidth) paint(mjpeg, mjpeg.naturalWidth, mjpeg.naturalHeight);
+    requestAnimationFrame(loop);
+  })();
+}
+function stopMjpeg(){ mjpegOn = false; mjpeg.removeAttribute('src'); }
+function fallBackToJpeg(why){
+  if(!useWebCodecs) return;
+  useWebCodecs = false;
+  L(why);
+  if(decoder){ try{ decoder.close(); }catch(e){} decoder = null; }
+  if(ws) ws.close();               // reconnects without ?video=h264
+  if(state === 'streaming') startMjpeg();
+}
+
+/* ---------------- status ---------------- */
+let state = 'idle', running = false, statusSeq = -1;
+function setStatus(st){
+  if(st.seq !== undefined){
+    if(st.seq < statusSeq) return;      // older than what we already show
+    statusSeq = st.seq;
+  }
+  const was = state;
+  state = st.state; running = !!st.running;
+  phoneStatus.innerText = st.state === 'streaming'
+    ? `● Live · ${st.device || 'phone'} · ${st.width}×${st.height}`
+    : ({idle:'Idle', starting:'Starting…', waiting:'Waiting for phone', error:'Problem'})[st.state] || st.state;
+  phoneStatus.className = st.state === 'streaming' ? 'live' : st.state === 'error' ? 'bad' : st.state === 'idle' ? '' : 'warn';
+  statusEl.innerText = st.message || '';
+  toggleBtn.innerText = running ? 'Stop' : 'Start Phone Stream';
+  toggleBtn.disabled = false;
+  if(st.state === 'streaming'){
+    if(!useWebCodecs) startMjpeg();
+  } else {
+    stopMjpeg();
+    if(decoder){ try{ decoder.reset(); }catch(e){} configured = false; waitingForKey = true; }
+    blank();
+    idleMsg.innerText = st.message || '';
+  }
+  if(st.state !== was && st.message) L(st.message);
+}
+
+toggleBtn.onclick = async () => {
+  toggleBtn.disabled = true;
+  const url = running ? '/stop_phone_adb' : '/start_phone_adb';
+  try{
+    const res = await fetch(url, { method: 'POST' });
+    const j = await res.json();
+    if(j.status) setStatus(j.status);
+  }catch(e){
+    L('Could not reach SkyGuard: ' + e);
+  }finally{
+    toggleBtn.disabled = false;
+  }
+};
+
+/* ---------------- socket (reconnects by itself) ---------------- */
+let ws = null, retry = 500;
+function connect(){
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${scheme}://${location.host}/ws_phone${useWebCodecs ? '?video=h264' : ''}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { retry = 500; statusSeq = -1; if(useWebCodecs) newDecoder(); };   // a restarted server counts from 0 again
+  ws.onmessage = (evt) => {
+    if(typeof evt.data !== 'string'){ onPacket(evt.data); return; }
+    let p; try{ p = JSON.parse(evt.data); }catch(e){ return; }
+    if(p.status){ setStatus(p.status); return; }
+    if(p.profile){
+      const pr = p.profile;
+      phoneStatus.title = `Detection: ${pr.label} at ${pr.imgsz}px, ${pr.infer_fps} fps on ${pr.device === 'cuda' ? 'GPU' : 'CPU'}`;
+      return;
+    }
+    if(p.alert){
+      L('ALERT:' + JSON.stringify(p.payload));
+      showAlert();
+      return;
+    }
+    // Alerts are decided by the server (debounced, logged, snapshotted);
+    // the page only draws what it is told.
+    if(p.boxes !== undefined && p.ts !== undefined) boxes.update(p.boxes, p.frame_w, p.frame_h);
+  };
+  ws.onclose = () => {
+    statusEl.innerText = 'Lost connection to SkyGuard, reconnecting…';
+    setTimeout(connect, retry);
+    retry = Math.min(5000, retry * 2);
+  };
+}
+connect();
+if(!useWebCodecs) L('This browser has no WebCodecs; using the JPEG preview instead (smoother in Chrome or Edge).');
+
+window._phoneViewer = { L, openDrawer, closeDrawer };
 </script>
 </body>
 </html>

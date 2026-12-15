@@ -284,6 +284,97 @@ def ensure_model():
 
 
 # --------------------------------------------------------------------------
+# phone tools (optional: only the phone stream needs them)
+# --------------------------------------------------------------------------
+TOOLS_DIR = BASE_DIR / "tools"
+SCRCPY_SERVER_URL = ("https://github.com/Genymobile/scrcpy/releases/download/"
+                     "v{v}/scrcpy-server-v{v}")
+# SHA-256 of scrcpy-server v3.3.3. phone.SCRCPY_VERSION pins the version; if
+# that is ever bumped, this has to change with it.
+SCRCPY_SERVER_SHA256 = {
+    "3.3.3": "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0",
+}
+PLATFORM_TOOLS_URL = "https://dl.google.com/android/repository/platform-tools-latest-{os}.zip"
+
+
+def fetch(url, dest, sha256=None, magic=None):
+    """Download to dest via a .part file, checking it before it is kept."""
+    partial = dest.with_name(dest.name + ".part")
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, open(partial, "wb") as fh:
+            shutil.copyfileobj(response, fh, 1 << 20)
+        data_ok = True
+        if magic is not None:
+            with open(partial, "rb") as fh:
+                data_ok = fh.read(len(magic)) == magic
+        if data_ok and sha256:
+            digest = hashlib.sha256(partial.read_bytes()).hexdigest()
+            data_ok = digest == sha256
+        if not data_ok:
+            raise ValueError("the downloaded file did not check out")
+        partial.replace(dest)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def ensure_phone_tools():
+    """Get what the phone stream needs: scrcpy's server and adb.
+
+    Best effort - a failure here only disables the phone stream, never the
+    webcam, so it is reported and skipped rather than stopping the launcher.
+    An installed scrcpy or adb is used as-is.
+    """
+    try:
+        if str(BASE_DIR) not in sys.path:
+            sys.path.insert(0, str(BASE_DIR))
+        import phone
+    except Exception as exc:
+        say(f"Phone stream unavailable: {exc}")
+        return
+    if phone.find_server() and phone.find_adb():
+        return
+
+    step("Setting up the phone stream tools")
+    TOOLS_DIR.mkdir(exist_ok=True)
+    version = phone.SCRCPY_VERSION
+
+    if not phone.find_server():
+        dest = TOOLS_DIR / f"scrcpy-server-v{version}"
+        say(f"Downloading the scrcpy {version} server (about 90 KB)")
+        try:
+            # it is a jar, so a zip: "PK"
+            fetch(SCRCPY_SERVER_URL.format(v=version), dest,
+                  sha256=SCRCPY_SERVER_SHA256.get(version), magic=b"PK")
+        except Exception as exc:
+            say(f"Could not download it ({exc}).")
+            say("The phone stream will not work until it is downloaded from")
+            say(f"    {SCRCPY_SERVER_URL.format(v=version)}")
+            say(f"and saved as {dest}")
+
+    if not phone.find_adb():
+        system = {"Windows": "windows", "Darwin": "darwin"}.get(platform.system(), "linux")
+        archive = TOOLS_DIR / "platform-tools.zip"
+        say("Downloading Android platform-tools (adb, about 10 MB)")
+        try:
+            fetch(PLATFORM_TOOLS_URL.format(os=system), archive, magic=b"PK")
+            import zipfile
+            with zipfile.ZipFile(archive) as zf:
+                zf.extractall(TOOLS_DIR)
+            if not IS_WINDOWS:
+                adb = TOOLS_DIR / "platform-tools" / "adb"
+                adb.chmod(adb.stat().st_mode | 0o111)   # zip does not keep the exec bit
+        except Exception as exc:
+            say(f"Could not set up adb ({exc}). Install Android platform-tools")
+            say("(https://developer.android.com/tools/releases/platform-tools)")
+            say("to use the phone stream.")
+        finally:
+            archive.unlink(missing_ok=True)
+
+    if phone.find_server() and phone.find_adb():
+        say("Phone stream tools ready.")
+
+
+# --------------------------------------------------------------------------
 # server
 # --------------------------------------------------------------------------
 def port_is_free(port, host="127.0.0.1"):
@@ -404,6 +495,7 @@ def main(argv=None):
     # Phase 2: running inside the venv - install, fetch, serve.
     install_deps(gpu=args.gpu, force=args.reinstall)
     ensure_model()
+    ensure_phone_tools()
     port = pick_port(args.port)
     run_server(args.host, port, open_browser=not args.no_browser)
     return 0

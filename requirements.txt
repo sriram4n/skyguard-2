@@ -26,6 +26,9 @@ torchvision>=0.19
 opencv-python>=4.10
 numpy>=1.26
 
+# --- Phone stream: decodes the phone's H.264 (see phone.py) ---
+av>=12
+
 # --- Async / Networking ---
 aiofiles>=24.1
 requests>=2.32
